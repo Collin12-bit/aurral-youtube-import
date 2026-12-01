@@ -1,10 +1,10 @@
 {
   "id": "youtube-import",
   "name": "YouTube Import",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api": 1,
   "description": "Download YouTube audio and optionally import it into a specific missing Aurral job.",
-  "repository": "https://github.com/Collinlong1/aurral-youtube-import",
+  "repository": "https://github.com/Collin12-bit/aurral-youtube-import",
   "uses": [
     "YouTube",
     "yt-dlp and FFmpeg on the Aurral server"
