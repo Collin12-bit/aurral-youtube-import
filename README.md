@@ -10,7 +10,7 @@ Aurral's yt-dlp search can miss a recording even when you already have its YouTu
 
 For Docker, use `ghcr.io/lklynet/aurral:nightly`, which includes yt-dlp and FFmpeg. On a native install, make a current yt-dlp and FFmpeg available on Aurral's `PATH`.
 
-1. In **Settings → Plugins**, install from `https://github.com/Collinlong1/aurral-youtube-import`.
+1. In **Settings → Plugins**, install from `https://github.com/Collin12-bit/aurral-youtube-import`.
 2. Select **YouTube Import** and enable it. Enable **Aurral API** access for direct import by job ID. Aurral supplies the credential automatically and grants the plugin administrator API access.
 
 Aurral's [plugin API](https://github.com/lklynet/aurral/blob/main/backend/services/plugins/plugin-api.md) is in beta. An Aurral update can affect plugin compatibility.
