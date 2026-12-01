@@ -1,0 +1,51 @@
+{
+  "id": "youtube-import",
+  "name": "YouTube Import",
+  "version": "1.0.0",
+  "api": 1,
+  "description": "Download YouTube audio and optionally import it into a specific missing Aurral job.",
+  "repository": "https://github.com/Collinlong1/aurral-youtube-import",
+  "uses": [
+    "YouTube",
+    "yt-dlp and FFmpeg on the Aurral server"
+  ],
+  "settings": [
+    {
+      "key": "url",
+      "label": "YouTube or YouTube Music URL",
+      "type": "text",
+      "help": "Save a single video URL. Use the schedule below or Download YouTube audio in a playlist menu."
+    },
+    {
+      "key": "jobId",
+      "label": "Missing-track job ID (optional)",
+      "type": "text",
+      "help": "Enter the exact missing job ID to import automatically. Leave blank to save audio for File on disk."
+    },
+    {
+      "key": "downloadOnSchedule",
+      "label": "Download saved link automatically",
+      "type": "boolean",
+      "help": "Checks the saved link every 15 minutes. If a job ID is set, the plugin imports the audio into that missing track."
+    }
+  ],
+  "actions": [
+    {
+      "id": "downloadAudio",
+      "label": "Download YouTube audio",
+      "target": "playlist",
+      "admin": true,
+      "background": true
+    },
+    {
+      "id": "downloadFromAlbum",
+      "label": "Download saved YouTube link",
+      "target": "album",
+      "admin": true,
+      "background": true
+    }
+  ],
+  "schedule": "15m",
+  "test": true,
+  "apiAccess": true
+}
