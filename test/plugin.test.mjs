@@ -29,7 +29,7 @@ echo "$*" >> '${calls}'
 case "$*" in
   *--dump-single-json*)
     case "$last" in
-      *${dead}) echo 'ERROR: [youtube] ${dead}: Video unavailable' >&2; exit 1 ;;
+      *${dead}) echo 'ERROR: [youtube] ${dead}: This video is unavailable' >&2; exit 1 ;;
       *${music}) echo '{"id":"${music}","title":"Song","track":"Song","artists":["Band"],"album":"Record","duration":201,"abr":129.5,"webpage_url_domain":"music.youtube.com"}' ;;
       *) echo '{"id":"${id}","title":"Band - Other Song (Official Video)","channel":"BandVEVO","duration":240.4,"abr":128}' ;;
     esac ;;
@@ -85,6 +85,17 @@ test("video details read YouTube Music fields and plain video titles", () => {
   assert.equal(video.music, false);
   const topic = describeVideo({ id, title: "Other Song", channel: "Band - Topic" });
   assert.deepEqual([topic.artist, topic.title], ["Band", "Other Song"]);
+  // Titles seen on real uploads.
+  for (const [title, channel, artist, expected] of [
+    ["Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)", "Rick Astley", "Rick Astley", "Never Gonna Give You Up"],
+    ["Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official", undefined, "Bohemian Rhapsody"],
+    ["PSY - GANGNAM STYLE(강남스타일) M/V", "officialpsy", undefined, "GANGNAM STYLE(강남스타일)"],
+    ["Ed Sheeran - Shape of You [Official Video]", "Ed Sheeran", "Ed Sheeran", "Shape of You"],
+    ["Band - Song (Live Video)", "Band", undefined, "Song (Live Video)"],
+    ["Band - Song (Remastered 2011) [Lyrics]", "Band", undefined, "Song (Remastered 2011)"],
+  ]) {
+    assert.equal(describeVideo({ id, title, channel, artist }).title, expected, title);
+  }
   // A dash that doesn't start with the channel's artist stays in the title.
   const unrelated = describeVideo({ id, title: "Intro - Live at Home", channel: "Band" });
   assert.deepEqual([unrelated.artist, unrelated.title], ["Band", "Intro - Live at Home"]);

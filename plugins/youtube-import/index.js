@@ -65,12 +65,28 @@ async function ytdlp(video, args, timeout) {
       throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
     }
     if (/sign in|not a bot/i.test(diagnostic)) throw new Error("YouTube requires sign-in for this video.");
-    if (/video unavailable|private video|removed/i.test(diagnostic)) throw new Error("This video is unavailable.");
+    if (/video (?:is )?unavailable|private video|has been removed|no longer available/i.test(diagnostic)) throw new Error("This video is unavailable.");
     throw new Error("yt-dlp could not read or download this video. Check yt-dlp and FFmpeg on the Aurral server.");
   }
 }
 
-const promo = /\s*[([](?:official\s+)?(?:music\s+video|video|audio|lyrics?(?:\s+video)?|visuali[sz]er|hd|4k|hq)[)\]]\s*$/i;
+// Bracketed notes about the upload, like "(Official Video)", "[4K Remaster]"
+// or "(Lyrics)", aren't part of the song's title. Notes that name another
+// recording, like "(Live Video)" or "(Acoustic)", stay so Aurral can tell
+// versions apart.
+const uploadNote = /\b(?:official|video|audio|visuali[sz]er|lyrics?|4k|hd|hq|m\/?v)(?![\p{L}\p{N}])/iu;
+const recordingNote = /\b(?:live|remix|acoustic|demo|instrumental|karaoke|version|edit|mix|session|cover|reprise)\b/i;
+
+function cleanVideoTitle(value) {
+  return String(value ?? "")
+    .replace(/\s*[([]([^()[\]]*)[)\]]/g, (group, inside) =>
+      uploadNote.test(inside) && !recordingNote.test(inside) ? "" : group)
+    .replace(/\s+(?:m\/v|mv|official (?:music )?video)\s*$/i, "")
+    .replace(/(\S)\s*(?:m\/v)$/i, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 const comparable = (value) => String(value ?? "").normalize("NFKC").toLowerCase()
   .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
@@ -88,14 +104,14 @@ export function describeVideo(info) {
   let artist = String(artists || info.artist || info.creator || "").trim();
   let title = String(info.track || "").trim();
   if (!title) {
-    title = String(info.title || "").trim();
-    while (promo.test(title)) title = title.replace(promo, "");
+    title = cleanVideoTitle(info.title);
     const split = /^(.+?)\s+[-–—]\s+(.+)$/.exec(title);
-    if (split && !artist) {
+    const known = artist || channel;
+    if (split) {
       const [, left, right] = split;
-      if (!channel || comparable(left).includes(comparable(channel)) ||
-          comparable(channel).includes(comparable(left))) {
-        artist = left.trim();
+      if (!known || comparable(left).includes(comparable(known)) ||
+          comparable(known).includes(comparable(left))) {
+        artist ||= left.trim();
         title = right.trim();
       }
     }
@@ -120,7 +136,10 @@ async function fetchVideo(video) {
   if (["is_live", "is_upcoming", "post_live"].includes(info.live_status)) {
     throw new Error("Live and upcoming streams can't be downloaded until YouTube finishes processing them.");
   }
-  return describeVideo({ ...info, id: video.id });
+  // Keep YouTube's own fields, so a change to describeVideo applies to cached
+  // links too.
+  return Object.fromEntries(["title", "track", "artist", "artists", "creator", "album", "channel",
+    "uploader", "duration", "abr", "webpage_url_domain"].map((key) => [key, info[key] ?? null]));
 }
 
 const cacheFile = (dataFolder) => join(dataFolder, "videos.json");
@@ -157,13 +176,13 @@ export async function lookupVideos(dataFolder, videos, { refresh = false } = {})
   const entries = await Promise.all(videos.map(async (video) => {
     const cached = cache[video.id];
     const age = now - Number(cached?.checkedAt || 0);
-    if (!refresh && cached && age < (cached.error ? failureAge : metadataAge)) {
+    if (!refresh && (cached?.info || cached?.error) && age < (cached.error ? failureAge : metadataAge)) {
       return [video.id, cached];
     }
     changed = true;
     if (!inflight.has(video.id)) {
       inflight.set(video.id, fetchVideo(video)
-        .then((details) => ({ checkedAt: Date.now(), video: details }))
+        .then((info) => ({ checkedAt: Date.now(), info }))
         .catch((error) => ({ checkedAt: Date.now(), error: error.message }))
         .finally(() => inflight.delete(video.id)));
     }
@@ -175,7 +194,10 @@ export async function lookupVideos(dataFolder, videos, { refresh = false } = {})
       console.warn(`Could not save YouTube video details: ${error.message}`);
     });
   }
-  return videos.map(({ id }) => ({ id, ...updated[id] }));
+  return videos.map(({ id }) => {
+    const { info, error } = updated[id];
+    return info ? { id, video: describeVideo({ ...info, id }) } : { id, error };
+  });
 }
 
 function relevance(result, track) {
