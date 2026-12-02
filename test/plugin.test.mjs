@@ -51,7 +51,12 @@ case "$*" in
     done ;;
 esac
 `, { mode: 0o755 });
-  await writeFile(join(bin, "ffmpeg"), "#!/bin/sh\necho ffmpeg version fixture\n", { mode: 0o755 });
+  await writeFile(join(bin, "ffmpeg"), `#!/bin/sh
+[ "$1" = -version ] && { echo ffmpeg version fixture; exit; }
+echo "$*" >> '${folder}/ffmpeg'
+while [ "$#" -gt 1 ]; do [ "$1" = -i ] && input=$2; shift; done
+cp "$input" "$1"
+`, { mode: 0o755 });
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}:${previousPath}`;
   t.after(() => { process.env.PATH = previousPath; });
@@ -283,4 +288,53 @@ test("search offers a saved album's videos only for tracks they could be", async
   assert.equal(await callCount(), 1);
   assert.equal((await plugin.test({ settings, dataFolder })).message,
     "1 ready for Manual Search: Band – Record (3 of 4 videos)");
+});
+
+test("an album is offered only as the whole release and downloads just the kept tracks", async (t) => {
+  const { folder, dataFolder } = await fixture(t);
+  const settings = { links: albumLink };
+  const release = (titles) => ({ artist: "Band", title: "Record", releaseMbid: null, releaseGroupMbid: null,
+    tracks: titles.map((title, index) => ({ title, trackNumber: index + 1, discNumber: 1, durationMs: null })) });
+  const album = release(["Song", "Other Song", "Closing Theme"]);
+  const source = plugin.downloadSource;
+  const [result] = await source.searchAlbum({ settings, dataFolder, album, upgrade: null });
+  assert.deepEqual(result, { id: albumId, title: "Record", artist: "Band", trackCount: 3, format: "m4a",
+    data: { kind: "album", id: albumId, url: albumLink } });
+  // A release track without a video, or an upgrade, gets no album.
+  assert.deepEqual(await source.searchAlbum({ settings, dataFolder, album: release(["Song", "Other Song", "Hidden", "Closing Theme"]), upgrade: null }), []);
+  assert.deepEqual(await source.searchAlbum({ settings, dataFolder, album, upgrade: { currentTier: null } }), []);
+
+  const { pending } = await source.downloadAlbum({ settings, dataFolder, result, album, directory: join(folder, "unused") });
+  const listed = await source.listFiles({ dataFolder, id: pending });
+  assert.deepEqual(listed.map(({ path }) => path),
+    ["Band/Record/01 - Song.m4a", "Band/Record/02 - Other Song.m4a", "Band/Record/03 - Closing Theme.m4a"]);
+  assert.ok(listed.every(({ size }) => size > 0));
+
+  await source.keepFiles({ dataFolder, id: pending, paths: [listed[0].path, listed[2].path] });
+  const directory = join(folder, "aurral");
+  let status;
+  for (let poll = 0; poll < 100 && !(status = await source.status({ dataFolder, id: pending, directory })).done; poll++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(status, { done: true });
+  assert.equal(await readFile(join(directory, listed[0].path), "utf8"), "fixture");
+  assert.equal(await readFile(join(directory, listed[2].path), "utf8"), "fixture");
+  await assert.rejects(readFile(join(directory, listed[1].path)));
+  const tags = await readFile(join(folder, "ffmpeg"), "utf8");
+  assert.match(tags, /-metadata title=Closing Theme -metadata artist=Band -metadata album_artist=Band -metadata album=Record -metadata track=3\/3 -metadata disc=1\/1/);
+
+  await source.discard({ dataFolder, id: pending });
+  await assert.rejects(source.listFiles({ dataFolder, id: pending }), /no longer available/);
+});
+
+test("multi-disc albums are listed in disc folders", async (t) => {
+  const { folder, dataFolder } = await fixture(t);
+  const album = { artist: "Band", title: "Record", tracks: [
+    { title: "Song", trackNumber: 1, discNumber: 1 }, { title: "Other Song", trackNumber: 2, discNumber: 1 },
+    { title: "Closing Theme", trackNumber: 1, discNumber: 2 }] };
+  const settings = { links: albumLink };
+  const [result] = await plugin.downloadSource.searchAlbum({ settings, dataFolder, album, upgrade: null });
+  const { pending } = await plugin.downloadSource.downloadAlbum({ settings, dataFolder, result, album, directory: folder });
+  assert.deepEqual((await plugin.downloadSource.listFiles({ dataFolder, id: pending })).map(({ path }) => path),
+    ["Band/Record/CD1/01 - Song.m4a", "Band/Record/CD1/02 - Other Song.m4a", "Band/Record/CD2/01 - Closing Theme.m4a"]);
 });

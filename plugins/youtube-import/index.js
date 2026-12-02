@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -594,6 +594,216 @@ async function download({ result, directory }) {
   return { path: file };
 }
 
+// --- Album source ---------------------------------------------------------
+// Aurral asks album sources for a release when several of its tracks are
+// missing. A saved album is offered only when every track on the release has
+// a matching video, because Aurral accepts an album only as the whole
+// release. The listing names each file "Artist/Album/[CDn/]NN - Title.m4a";
+// Aurral keeps the files for the tracks it is missing, and only those are
+// downloaded and tagged, in the background while Aurral polls `status`.
+
+const albumAge = 2 * 24 * hour;
+const albumTrackTimeout = 5 * 60_000;
+const maxTrackFailures = 3;
+
+function releaseReference(album) {
+  return (Array.isArray(album?.tracks) ? album.tracks : []).flatMap((track) =>
+    Number.isInteger(track?.trackNumber) && track.trackNumber > 0 && String(track.title ?? "").trim()
+      ? [{ title: String(track.title), number: track.trackNumber,
+        disc: Number.isInteger(track.discNumber) && track.discNumber > 0 ? track.discNumber : 1,
+        durationMs: track.durationMs ?? null }]
+      : []);
+}
+
+// The whole release, track for track, or nothing.
+function planAlbum(saved, album) {
+  const reference = releaseReference(album);
+  if (!reference.length || reference.length !== album.tracks.length) return null;
+  const { tracks, skipped } = matchAlbumPlaylist(saved.tracks, reference);
+  if (skipped || tracks.length !== reference.length) return null;
+  const artist = String(album.artist || saved.artist);
+  const title = String(album.title || saved.title);
+  const discs = new Set(tracks.map(({ disc }) => disc)).size > 1;
+  const folder = `${fileTitle(artist)}/${fileTitle(title)}`;
+  return tracks.map((track) => ({
+    path: `${folder}/${discs ? `CD${track.disc}/` : ""}${String(track.number).padStart(2, "0")} - ${fileTitle(track.title)}.m4a`,
+    video: track.entry.id, music: track.entry.music, durationMs: track.entry.durationMs ?? track.durationMs,
+    title: track.title, artist, album: title, number: track.number, disc: track.disc,
+    total: tracks.filter(({ disc }) => disc === track.disc).length, discs: discs ? Math.max(...tracks.map(({ disc }) => disc)) : 1,
+  }));
+}
+
+async function searchAlbum({ settings, dataFolder, album, upgrade }) {
+  if (upgrade) return [];
+  const { albums } = savedLinks(settings.links);
+  if (!albums.length || !releaseReference(album).length) return [];
+  const found = await lookupLinks(dataFolder, albums);
+  return found.flatMap((link) => {
+    const plan = link.album && planAlbum(link.album, album);
+    return plan ? [{
+      id: link.id, title: String(album.title || link.album.title), artist: String(album.artist || link.album.artist),
+      trackCount: plan.length, format: "m4a", data: { kind: link.kind, id: link.id, url: link.url },
+    }] : [];
+  });
+}
+
+const albumFolder = (dataFolder, id) => join(dataFolder, "albums", id);
+const albumState = (dataFolder, id) => join(albumFolder(dataFolder, id), "state.json");
+const pendingId = /^[0-9a-f-]{36}$/;
+
+async function readAlbum(dataFolder, id) {
+  if (!pendingId.test(String(id))) throw new Error("Unknown album download.");
+  try {
+    return JSON.parse(await readFile(albumState(dataFolder, id), "utf8"));
+  } catch {
+    throw new Error("This album download is no longer available.");
+  }
+}
+
+async function saveAlbum(dataFolder, state) {
+  const file = albumState(dataFolder, state.id);
+  const temporary = `${file}.${randomUUID()}`;
+  try {
+    await writeFile(temporary, JSON.stringify(state));
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function pruneAlbums(dataFolder) {
+  const entries = await readdir(join(dataFolder, "albums"), { withFileTypes: true }).catch(() => []);
+  const cutoff = Date.now() - albumAge;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !pendingId.test(entry.name) || workers.has(entry.name)) continue;
+    const folder = albumFolder(dataFolder, entry.name);
+    if ((await stat(folder).catch(() => null))?.mtimeMs < cutoff) {
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function downloadAlbum({ settings, dataFolder, result, album }) {
+  const data = result?.data ?? {};
+  let link;
+  try {
+    link = parseAlbumLink(data.url);
+  } catch {
+    throw new Error("This result has no YouTube album.");
+  }
+  const [found] = await lookupLinks(dataFolder, [link]);
+  if (!found.album) throw new Error(found.error || "YouTube didn't return this album.");
+  const plan = planAlbum(found.album, album);
+  if (!plan) throw new Error("The saved album no longer matches every track of this release.");
+  await pruneAlbums(dataFolder);
+  const id = randomUUID();
+  await mkdir(join(albumFolder(dataFolder, id), "files"), { recursive: true });
+  await saveAlbum(dataFolder, {
+    id, link, created: Date.now(), kept: null,
+    files: plan.map((file) => ({ ...file, state: "planned", failures: 0 })),
+  });
+  console.info(`Album download ${id}: ${plan.length} tracks of ${plan[0].album} listed.`);
+  return { pending: id };
+}
+
+async function listFiles({ dataFolder, id }) {
+  const state = await readAlbum(dataFolder, id);
+  // The size is an estimate from the length at about 130 kbit/s.
+  return state.files.map(({ path, durationMs }) => ({
+    path, size: Math.round(((durationMs || 240_000) / 1000) * 16_250),
+  }));
+}
+
+const workers = new Map();
+
+function startWorker(dataFolder, id) {
+  if (!workers.has(id)) {
+    workers.set(id, runAlbum(dataFolder, id)
+      .catch((error) => console.warn(`Album download ${id}: ${error.message}`))
+      .finally(() => workers.delete(id)));
+  }
+  return workers.get(id);
+}
+
+async function keepFiles({ dataFolder, id, paths }) {
+  const state = await readAlbum(dataFolder, id);
+  const keep = new Set(Array.isArray(paths) ? paths : []);
+  state.kept = state.files.filter(({ path }) => keep.has(path)).map(({ path }) => path);
+  await saveAlbum(dataFolder, state);
+  console.info(`Album download ${id}: downloading ${state.kept.length} of ${state.files.length} tracks.`);
+  startWorker(dataFolder, id);
+}
+
+async function tagTrack(source, target, file) {
+  const tags = {
+    title: file.title, artist: file.artist, album_artist: file.artist, album: file.album,
+    track: `${file.number}/${file.total}`, disc: `${file.disc}/${file.discs}`,
+  };
+  await exec("ffmpeg", [
+    "-nostdin", "-y", "-v", "error", "-i", source, "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "copy",
+    ...Object.entries(tags).flatMap(([key, value]) => ["-metadata", `${key}=${value}`]), target,
+  ], { timeout: 60_000 });
+}
+
+// Downloads the kept files one at a time. The state file records each
+// track, so a restarted plugin picks up where it stopped when Aurral next
+// asks for the status.
+async function runAlbum(dataFolder, id) {
+  for (;;) {
+    const state = await readAlbum(dataFolder, id);
+    const kept = new Set(state.kept ?? state.files.map(({ path }) => path));
+    const file = state.files.find((entry) => kept.has(entry.path) && entry.state === "planned");
+    if (!file) return;
+    const staging = join(albumFolder(dataFolder, id), `track-${randomUUID()}`);
+    let outcome;
+    try {
+      await mkdir(staging, { recursive: true });
+      const audio = await downloadVideo(file.video, file.music, staging, "audio", albumTrackTimeout);
+      const target = join(albumFolder(dataFolder, id), "files", file.path);
+      await mkdir(join(target, ".."), { recursive: true });
+      await tagTrack(join(staging, audio), target, file);
+      outcome = { state: "done" };
+    } catch (error) {
+      const failures = file.failures + 1;
+      console.warn(`Album download ${id}, ${file.path}: ${error.message}`);
+      outcome = { failures, state: failures >= maxTrackFailures ? "failed" : "planned", error: error.message };
+    } finally {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+    // Discarded while downloading: stop.
+    const current = await readAlbum(dataFolder, id).catch(() => null);
+    if (!current) return;
+    Object.assign(current.files.find((entry) => entry.path === file.path), outcome);
+    await saveAlbum(dataFolder, current);
+  }
+}
+
+async function albumStatus({ dataFolder, id, directory }) {
+  const state = await readAlbum(dataFolder, id);
+  const kept = new Set(state.kept ?? state.files.map(({ path }) => path));
+  const files = state.files.filter(({ path }) => kept.has(path));
+  if (files.some(({ state: progress }) => progress === "planned")) {
+    startWorker(dataFolder, id);
+    return { done: false };
+  }
+  const done = files.filter(({ state: progress }) => progress === "done");
+  if (!done.length) {
+    throw new Error(`No track could be downloaded. ${files.find(({ error }) => error)?.error ?? ""}`.trim());
+  }
+  for (const file of done) {
+    const target = join(directory, file.path);
+    await mkdir(join(target, ".."), { recursive: true });
+    await copyFile(join(albumFolder(dataFolder, id), "files", file.path), target);
+  }
+  console.info(`Album download ${id}: handed ${done.length} of ${files.length} tracks to Aurral.`);
+  return { done: true };
+}
+
+async function discard({ dataFolder, id }) {
+  if (!pendingId.test(String(id))) return;
+  await rm(albumFolder(dataFolder, id), { recursive: true, force: true });
+}
+
 async function test({ settings, dataFolder }) {
   const options = { timeout: 10_000, maxBuffer: 512 * 1024 };
   const [version, ffmpeg, help] = await Promise.all([
@@ -631,5 +841,7 @@ async function test({ settings, dataFolder }) {
 
 export default {
   test,
-  downloadSource: { search, download },
+  downloadSource: {
+    search, download, searchAlbum, downloadAlbum, listFiles, keepFiles, status: albumStatus, discard,
+  },
 };

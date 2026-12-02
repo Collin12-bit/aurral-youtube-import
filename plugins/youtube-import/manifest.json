@@ -1,7 +1,7 @@
 {
   "id": "youtube-import",
   "name": "YouTube Import",
-  "version": "1.1.0",
+  "version": "2.0.0-beta.1",
   "api": 1,
   "description": "Adds YouTube links you save to Manual Search, so you can fill a missing track from a specific video.",
   "repository": "https://github.com/Collin12-bit/aurral-youtube-import",
@@ -20,7 +20,7 @@
   "test": true,
   "actions": [],
   "events": [],
-  "downloadSource": {},
+  "downloadSource": { "albums": true, "files": true },
   "importList": null,
   "schedule": null,
   "apiAccess": false
