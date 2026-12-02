@@ -7,54 +7,93 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 
 const maxLinks = 25;
+const maxAlbumTracks = 250;
+const maxResults = 50;
 const hour = 60 * 60_000;
 const metadataAge = 7 * 24 * hour;
 const failureAge = hour;
 const metadataTimeout = 25_000;
+const albumTimeout = 50_000;
 const downloadTimeout = 25 * 60_000;
 const videoId = /^[A-Za-z0-9_-]{11}$/;
+const youtubeHosts = ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"];
+
+function youtubeUrl(value) {
+  const input = URL.parse(String(value ?? "").trim());
+  return input && ["https:", "http:"].includes(input.protocol) &&
+    !input.username && !input.password && !input.port ? input : null;
+}
 
 export function parseVideo(value) {
-  const input = URL.parse(String(value ?? "").trim());
-  if (input && ["https:", "http:"].includes(input.protocol) &&
-      !input.username && !input.password && !input.port) {
+  const input = youtubeUrl(value);
+  if (input) {
     const { hostname, pathname, searchParams } = input;
     let id;
     if (hostname === "youtu.be") id = /^\/([\w-]+)\/?$/.exec(pathname)?.[1];
-    if (["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"].includes(hostname)) {
+    if (youtubeHosts.includes(hostname)) {
       id = pathname === "/watch" ? searchParams.get("v") :
         /^\/(?:shorts|embed|live)\/([\w-]+)\/?$/.exec(pathname)?.[1];
     }
     if (id && videoId.test(id)) {
       const host = hostname === "music.youtube.com" ? hostname : "www.youtube.com";
-      return { id, url: `https://${host}/watch?v=${id}` };
+      return { kind: "video", id, url: `https://${host}/watch?v=${id}` };
     }
   }
   throw new Error("Enter a link to one YouTube or YouTube Music video.");
+}
+
+// A YouTube Music album page or a playlist with one video per track. Mixes
+// (RD…) are generated per listener, so they aren't albums.
+export function parseAlbumLink(value) {
+  const input = youtubeUrl(value);
+  if (input && youtubeHosts.includes(input.hostname)) {
+    const browse = /^\/browse\/(MPREb_[A-Za-z0-9_-]+)\/?$/.exec(input.pathname)?.[1];
+    if (input.hostname === "music.youtube.com" && browse) {
+      return { kind: "album", id: browse, url: `https://music.youtube.com/browse/${browse}` };
+    }
+    const list = input.searchParams.get("list");
+    if (input.pathname === "/playlist" && list && /^[A-Za-z0-9_-]{10,100}$/.test(list) && !list.startsWith("RD")) {
+      const host = input.hostname === "music.youtube.com" ? input.hostname : "www.youtube.com";
+      return { kind: "album", id: list, url: `https://${host}/playlist?list=${list}` };
+    }
+  }
+  throw new Error("Enter a YouTube Music album or a YouTube playlist link.");
 }
 
 // The setting holds any number of links separated by spaces, commas or new
 // lines. Invalid entries are reported by Test and skipped by searches, so one
 // typo doesn't fail every automatic search.
 export function savedLinks(value) {
-  const videos = new Map();
+  const links = new Map();
   const invalid = [];
   for (const entry of String(value ?? "").split(/[\s,]+/).filter(Boolean)) {
+    let link;
     try {
-      const video = parseVideo(entry);
-      if (!videos.has(video.id)) videos.set(video.id, video);
+      link = parseVideo(entry);
     } catch {
-      invalid.push(entry);
+      try {
+        link = parseAlbumLink(entry);
+      } catch {
+        invalid.push(entry);
+        continue;
+      }
     }
+    if (!links.has(link.id)) links.set(link.id, link);
   }
-  return { videos: [...videos.values()].slice(0, maxLinks), invalid, extra: Math.max(0, videos.size - maxLinks) };
+  const kept = [...links.values()].slice(0, maxLinks);
+  return {
+    videos: kept.filter(({ kind }) => kind === "video"),
+    albums: kept.filter(({ kind }) => kind === "album"),
+    invalid,
+    extra: Math.max(0, links.size - maxLinks),
+  };
 }
 
-async function ytdlp(video, args, timeout) {
+async function ytdlp(link, args, timeout) {
   try {
     return await exec("yt-dlp", [
-      "--ignore-config", "--no-playlist", "--js-runtimes", `node:${process.execPath}`,
-      ...args, "--", video.url,
+      "--ignore-config", link.kind === "album" ? "--yes-playlist" : "--no-playlist",
+      "--js-runtimes", `node:${process.execPath}`, ...args, "--", link.url,
     ], { timeout, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 });
   } catch (error) {
     if (error.code === "ENOENT") throw new Error("Install yt-dlp on the Aurral server.");
@@ -64,9 +103,12 @@ async function ytdlp(video, args, timeout) {
     if (/no such option.*--js-runtimes|unrecognized arguments.*--js-runtimes/i.test(diagnostic)) {
       throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
     }
-    if (/sign in|not a bot/i.test(diagnostic)) throw new Error("YouTube requires sign-in for this video.");
-    if (/video (?:is )?unavailable|private video|has been removed|no longer available/i.test(diagnostic)) throw new Error("This video is unavailable.");
-    throw new Error("yt-dlp could not read or download this video. Check yt-dlp and FFmpeg on the Aurral server.");
+    const what = link.kind === "album" ? "playlist" : "video";
+    if (/sign in|not a bot/i.test(diagnostic)) throw new Error(`YouTube requires sign-in for this ${what}.`);
+    if (/(?:video|playlist) (?:is )?unavailable|does not exist|private (?:video|playlist)|has been removed|no longer available/i.test(diagnostic)) {
+      throw new Error(`This ${what} is unavailable.`);
+    }
+    throw new Error(`yt-dlp could not read or download this ${what}. Check yt-dlp and FFmpeg on the Aurral server.`);
   }
 }
 
@@ -128,8 +170,64 @@ export function describeVideo(info) {
   };
 }
 
-async function fetchVideo(video) {
-  const { stdout } = await ytdlp(video, [
+const unavailableTitle = /^\[?(?:(?:private|deleted|unavailable) video|unreleased)\]?$/i;
+
+// An album lists its tracks in order. A YouTube Music album is titled
+// "Album - Title" and has no channel, so the artist is the channel most of
+// its tracks come from. A playlist someone made is credited the same way,
+// not to its owner.
+export function describeAlbum(info) {
+  const entries = Array.isArray(info.entries) ? info.entries : [];
+  const channels = new Map();
+  for (const entry of entries) {
+    const name = channelArtist(entry.channel || entry.uploader);
+    if (name) channels.set(name, (channels.get(name) ?? 0) + 1);
+  }
+  const [common] = [...channels].sort((left, right) => right[1] - left[1]);
+  const artist = common?.[0] || channelArtist(info.channel || info.uploader) || "Various Artists";
+  const music = info.webpage_url_domain === "music.youtube.com" || /^OLAK5uy_/.test(String(info.id ?? ""));
+  return {
+    id: String(info.id),
+    title: String(info.title || "YouTube playlist").replace(/^(?:album|ep|single)\s+-\s+/i, "").trim(),
+    artist,
+    count: Number.isInteger(info.playlist_count) ? info.playlist_count : entries.length,
+    tracks: entries.map((entry, index) => {
+      const title = String(entry.title || "").trim();
+      const available = videoId.test(entry.id ?? "") && title && !unavailableTitle.test(title) &&
+        !["private", "needs_auth", "subscriber_only", "premium_only"].includes(entry.availability);
+      const described = available ? describeVideo({ ...entry, webpage_url_domain: music ? "music.youtube.com" : null }) : null;
+      return {
+        position: index + 1,
+        title: described?.title ?? title,
+        rawTitle: title,
+        artist: described?.artist ?? artist,
+        durationMs: Number(entry.duration) > 0 ? Math.round(Number(entry.duration) * 1000) : null,
+        id: available ? entry.id : null,
+        music,
+      };
+    }),
+  };
+}
+
+async function fetchLink(link) {
+  if (link.kind === "album") {
+    const { stdout } = await ytdlp(link, [
+      "--flat-playlist", "--skip-download", "--dump-single-json", "--playlist-end", String(maxAlbumTracks + 1),
+    ], albumTimeout);
+    const info = JSON.parse(stdout);
+    const entries = Array.isArray(info.entries) ? info.entries : [];
+    if (!entries.length) throw new Error("This playlist has no videos.");
+    if (entries.length > maxAlbumTracks || info.playlist_count > maxAlbumTracks) {
+      throw new Error(`Playlists can have up to ${maxAlbumTracks} videos.`);
+    }
+    return {
+      id: info.id ?? null, title: info.title ?? null, channel: info.channel ?? null, uploader: info.uploader ?? null,
+      playlist_count: info.playlist_count ?? null, webpage_url_domain: info.webpage_url_domain ?? null,
+      entries: entries.map((entry) => Object.fromEntries(["id", "title", "duration", "channel", "uploader", "availability"]
+        .map((key) => [key, entry?.[key] ?? null]))),
+    };
+  }
+  const { stdout } = await ytdlp(link, [
     "--skip-download", "--dump-single-json", "-f", "bestaudio[ext=m4a]/bestaudio",
   ], metadataTimeout);
   const info = JSON.parse(stdout);
@@ -166,57 +264,305 @@ async function writeCache(dataFolder, cache) {
 
 const inflight = new Map();
 
-// Automatic searches call the plugin for every wanted track, so video details
+// Automatic searches call the plugin for every wanted track, so link details
 // are kept in the data folder. Failures are kept for an hour so a dead link
 // doesn't slow every search.
-export async function lookupVideos(dataFolder, videos, { refresh = false } = {}) {
+export async function lookupLinks(dataFolder, links, { refresh = false } = {}) {
   const cache = await readCache(dataFolder);
   const now = Date.now();
-  let changed = Object.keys(cache).some((id) => !videos.some((video) => video.id === id));
-  const entries = await Promise.all(videos.map(async (video) => {
-    const cached = cache[video.id];
+  let changed = Object.keys(cache).some((id) => !links.some((link) => link.id === id));
+  const entries = await Promise.all(links.map(async (link) => {
+    const cached = cache[link.id];
     const age = now - Number(cached?.checkedAt || 0);
     if (!refresh && (cached?.info || cached?.error) && age < (cached.error ? failureAge : metadataAge)) {
-      return [video.id, cached];
+      return [link.id, cached];
     }
     changed = true;
-    if (!inflight.has(video.id)) {
-      inflight.set(video.id, fetchVideo(video)
+    if (!inflight.has(link.id)) {
+      inflight.set(link.id, fetchLink(link)
         .then((info) => ({ checkedAt: Date.now(), info }))
         .catch((error) => ({ checkedAt: Date.now(), error: error.message }))
-        .finally(() => inflight.delete(video.id)));
+        .finally(() => inflight.delete(link.id)));
     }
-    return [video.id, await inflight.get(video.id)];
+    return [link.id, await inflight.get(link.id)];
   }));
   const updated = Object.fromEntries(entries);
   if (changed) {
     await writeCache(dataFolder, updated).catch((error) => {
-      console.warn(`Could not save YouTube video details: ${error.message}`);
+      console.warn(`Could not save YouTube link details: ${error.message}`);
     });
   }
-  return videos.map(({ id }) => {
-    const { info, error } = updated[id];
-    return info ? { id, video: describeVideo({ ...info, id }) } : { id, error };
+  return links.map((link) => {
+    const { info, error } = updated[link.id];
+    if (!info) return { ...link, error };
+    return link.kind === "album"
+      ? { ...link, album: describeAlbum({ ...info, id: info.id ?? link.id }) }
+      : { ...link, video: describeVideo({ ...info, id: link.id }) };
   });
 }
 
-function relevance(result, track) {
-  const want = comparable(track?.title);
-  const have = comparable(result.title);
-  if (!want || !have) return 0;
-  if (want === have) return 2;
-  return have.includes(want) || want.includes(have) ? 1 : 0;
+// --- Title matching -------------------------------------------------------
+// Compares a YouTube title with the title Aurral has for a track. It
+// tolerates composer prefixes, arrangement notes and spelling, and compares
+// classical catalog numbers and movement names together, so "BWV 1007:
+// I. Prélude" never matches "BWV 1009: I. Prélude".
+
+function matchTitle(title) {
+  return String(title ?? "").normalize("NFKC").toLowerCase()
+    .replace(/\s*[([](?:official (?:music )?video|official audio|lyric video)[)\]]\s*$/i, "")
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").trim();
+}
+
+const trackKey = ({ disc = 1, number }) => `${disc}:${number}`;
+
+function titleShape(title) {
+  const normalize = (value) => matchTitle(value).normalize("NFD").replace(/\p{M}/gu, "")
+    .replace(/\b(bwv|hwv|rv|k|kv|d|hob|woo|s|op|no|l|m|fp|r|th)(?=\d)/g, "$1 ");
+  const normalized = normalize(title);
+  const withoutArrangement = String(title ?? "").replace(
+    /\s*[([](?:arr\.?|arranged|arrangement|version for)\b[^()[\]]*[)\]]/gi, "",
+  );
+  const bare = normalize(withoutArrangement);
+  const prefix = /^([\p{L}\p{M}.'’&, -]{2,45}):\s+(.+)$/u.exec(withoutArrangement);
+  const composer = prefix && normalize(prefix[1]);
+  const body = prefix ? normalize(prefix[2]) : bare;
+  const catalog = /\b(?:bwv|hwv|rv|k|kv|d|hob|woo|s|l|m|fp|r|th) \d+[a-z]?\b/.exec(body) ??
+    /\bop \d+[a-z]?\b/.exec(body);
+  const movement = catalog && body.slice(catalog.index + catalog[0].length).trim()
+    .replace(/^(?:(?:major|minor) )?(?:[ivxlcdm]+|\d+)\s+(?=[a-z])|^(?:major|minor)\s+/, "");
+  const work = catalog && new Set(body.slice(0, catalog.index).trim().split(" "));
+  const words = new Set(body.split(" "));
+  const versions = normalized.match(/\b(?:live|remix|remaster(?:ed)?|acoustic|demo|instrumental|karaoke|reprise|mono|stereo)\b/g);
+  return {
+    normalized, bare, body, composer, catalog: catalog?.[0], movement, work, words,
+    numbers: [...words].filter((word) => /^\d/.test(word)).sort().join(" "),
+    versions: [...new Set(versions)].sort().join(" "),
+  };
+}
+
+// 4: same title, 3: same apart from a composer prefix or arrangement note,
+// 2: same catalog number and movement, 1: mostly the same words, 0: different.
+export function titleScore(left, right) {
+  if (left.normalized === right.normalized) return 4;
+  if (left.versions !== right.versions ||
+      (left.composer && right.composer && left.composer !== right.composer)) return 0;
+  if (left.bare && left.bare === right.bare) return 3;
+  const sameBody = left.body === right.bare || left.bare === right.body || left.body === right.body;
+  if (sameBody && !/^(?:[ivxlcdm]+|\d+)\s/.test(left.body) &&
+      !/^(?:[ivxlcdm]+|\d+)\s/.test(right.body)) return 3;
+  if (left.catalog && right.catalog) {
+    if (left.catalog !== right.catalog) return 0;
+    if (left.movement && right.movement) {
+      const sameWork = !left.catalog.startsWith("op ") ||
+        [...left.work].filter((word) => right.work.has(word)).length >= 2;
+      return sameWork && left.movement === right.movement ? 2 : 0;
+    }
+  }
+  if (left.numbers && right.numbers && left.numbers !== right.numbers) return 0;
+  const shared = [...left.words].filter((word) => right.words.has(word)).length;
+  return shared >= 3 &&
+    shared / Math.min(left.words.size, right.words.size) >= 0.8 &&
+    shared / Math.max(left.words.size, right.words.size) >= 0.55 ? 1 : 0;
+}
+
+function uniqueBest(scores) {
+  let best = 0;
+  let index = -1;
+  for (const [candidate, score] of scores.entries()) {
+    if (score > best) {
+      best = score;
+      index = candidate;
+    } else if (score === best) {
+      index = -1;
+    }
+  }
+  return index;
+}
+
+// 1: lengths agree, 0: unknown or close, -1: too different to be the same recording.
+function durationScore(source, target) {
+  if (!(source > 0 && target > 0)) return 0;
+  const difference = Math.abs(source - target);
+  if (difference > Math.max(15_000, target * 0.15)) return -1;
+  return difference <= Math.max(3_000, target * 0.035) ? 1 : 0;
+}
+
+function findGapMatches(candidates) {
+  // Find the longest ordered alignment; keep only pairs present in every
+  // optimal alignment. A skip on either side can leave a gap.
+  function longest(excluded) {
+    const best = [];
+    for (const [index, [target, source]] of candidates.entries()) {
+      if (index === excluded) { best.push(0); continue; }
+      let length = 1;
+      for (let previous = 0; previous < index; previous++) {
+        const [earlierTarget, earlierSource] = candidates[previous];
+        if (earlierTarget < target && earlierSource < source) length = Math.max(length, best[previous] + 1);
+      }
+      best.push(length);
+    }
+    return Math.max(0, ...best);
+  }
+  const length = longest(-1);
+  return candidates.filter((_, index) => longest(index) < length);
+}
+
+function conflictsWithOrder(entry, track) {
+  const opus = (title) => /\bop\.?\s*(\d+[a-z]?)/i.exec(title)?.[1]?.toLowerCase();
+  const sourceOpus = opus(entry.title);
+  const targetOpus = opus(track.title);
+  const source = titleShape(entry.title);
+  const target = titleShape(track.title);
+  return Boolean(
+    (sourceOpus && targetOpus && sourceOpus !== targetOpus) ||
+    (source.catalog && target.catalog && source.catalog !== target.catalog &&
+      !source.catalog.startsWith("op ") && !target.catalog.startsWith("op ")) ||
+    source.versions !== target.versions,
+  );
+}
+
+// Pairs an album's tracks (`reference`: disc, number, title and durationMs)
+// with playlist entries (title, durationMs and an id when available). A track
+// is filled only when one entry is clearly its best match, so ambiguous or
+// missing tracks stay unfilled and Aurral searches for them separately.
+export function matchAlbumPlaylist(entries, reference) {
+  const ordered = [...reference].sort((a, b) => a.disc - b.disc || a.number - b.number);
+  const titles = ordered.map(({ title }) => titleShape(title));
+  const titleScores = entries.map(({ title, id }) => {
+    if (!id) return titles.map(() => 0);
+    const shape = titleShape(title);
+    return titles.map((candidate) => titleScore(shape, candidate));
+  });
+  const scores = titleScores.map((row, source) => row.map((score, target) => {
+    const duration = durationScore(entries[source].durationMs, ordered[target].durationMs);
+    return score > 0 && duration >= 0 ? score * 2 + duration : 0;
+  }));
+  const matches = new Map();
+  const used = new Set();
+  const preferred = scores.map(uniqueBest);
+  const byTarget = ordered.map((_, target) => scores.map((row) => row[target]));
+  for (const [target, column] of byTarget.entries()) {
+    const source = uniqueBest(column);
+    if (source >= 0 && preferred[source] === target) {
+      matches.set(target, source);
+      used.add(source);
+    }
+  }
+
+  // Repeated titles: strong neighbors on both sides can place them.
+  const contextual = new Set();
+  const anchors = [...matches].sort(([a], [b]) => a - b);
+  for (let index = 1; index < anchors.length; index++) {
+    const [before, start] = anchors[index - 1];
+    const [after, end] = anchors[index];
+    if (scores[start][before] < 4 || scores[end][after] < 4 ||
+        end <= start || after - before > 12 || end - start > 12 ||
+        anchors.some(([target, source]) => (target < before && source > start) ||
+          (target > after && source < end))) continue;
+    const candidates = [];
+    for (let target = before + 1; target < after; target++) {
+      for (let source = start + 1; source < end; source++) {
+        const score = scores[source][target];
+        if (!used.has(source) && score >= 4 &&
+            score === Math.max(...scores[source]) && score === Math.max(...byTarget[target])) {
+          candidates.push([target, source]);
+        }
+      }
+    }
+    for (const [target, source] of findGapMatches(candidates)) {
+      contextual.add(target);
+      matches.set(target, source);
+      used.add(source);
+    }
+  }
+
+  // A complete playlist in album order: titles and the duration pattern
+  // confirm the edition, so a track whose title differs (a translation, say)
+  // still matches its position when the lengths agree.
+  const aligned = new Set();
+  if (entries.length === ordered.length && entries.every(({ id }) => id)) {
+    const strong = [...matches].filter(([target, source]) => scores[source][target] >= 4);
+    const agreeing = strong.filter(([target, source]) => target === source).length;
+    const close = ordered.filter((track, index) =>
+      durationScore(entries[index].durationMs, track.durationMs) === 1).length;
+    if (agreeing >= Math.max(3, ordered.length / 2) &&
+        agreeing >= strong.length * 0.95 && close >= ordered.length * 0.8) {
+      for (const [target, track] of ordered.entries()) {
+        if (matches.has(target) || used.has(target)) continue;
+        if (durationScore(entries[target].durationMs, track.durationMs) !== 1 ||
+            conflictsWithOrder(entries[target], track)) continue;
+        matches.set(target, target);
+        used.add(target);
+        aligned.add(target);
+      }
+    }
+  }
+
+  return {
+    tracks: ordered.flatMap((track, target) => {
+      if (!matches.has(target)) return [];
+      const source = matches.get(target);
+      return [{
+        ...track, entry: entries[source],
+        reason: aligned.has(target) ? "album order and duration"
+          : contextual.has(target) ? "neighboring tracks"
+            : durationScore(entries[source].durationMs, track.durationMs) === 1 ? "title and duration" : "title",
+      }];
+    }),
+    skipped: ordered.length - matches.size,
+  };
+}
+
+// --- Track source ---------------------------------------------------------
+
+function trackRelevance(result, track) {
+  if (!track?.title) return 0;
+  const score = titleScore(titleShape(result.title), titleShape(track.title));
+  const duration = durationScore(result.durationMs, track.durationMs);
+  return score > 0 && duration >= 0 ? score * 2 + duration : 0;
+}
+
+// The video on a saved album at the track's own position, when the album is
+// the track's album and nothing contradicts it.
+function positionMatch(album, track) {
+  if (!track?.trackNumber || Number(track.discNumber ?? 1) !== 1 || !track.album ||
+      titleScore(titleShape(album.title), titleShape(track.album)) < 3) return null;
+  const entry = album.tracks[track.trackNumber - 1];
+  return entry?.id && durationScore(entry.durationMs, track.durationMs) === 1 &&
+    !conflictsWithOrder(entry, track) ? entry : null;
 }
 
 async function search({ settings, dataFolder, track, upgrade }) {
   // YouTube audio is lossy AAC, so it is never offered as a quality upgrade.
   if (upgrade) return [];
-  const { videos } = savedLinks(settings.links);
-  if (!videos.length) return [];
-  const found = await lookupVideos(dataFolder, videos);
-  return found.flatMap(({ video }) => video ? [video] : [])
-    .sort((left, right) => relevance(right, track) - relevance(left, track))
-    .map(({ id, title, artist, album, durationMs, format, bitrate, music }) => ({
+  const { videos, albums } = savedLinks(settings.links);
+  if (!videos.length && !albums.length) return [];
+  const found = await lookupLinks(dataFolder, [...videos, ...albums]);
+  const results = new Map();
+  const add = (result, score) => {
+    if (!results.has(result.id) || results.get(result.id).score < score) results.set(result.id, { result, score });
+  };
+  // A saved video is offered for every track; Aurral's matcher decides.
+  for (const { video } of found) {
+    if (video) add(video, trackRelevance(video, track) + 1);
+  }
+  // An album's videos are offered only for tracks they could be.
+  for (const { album } of found) {
+    if (!album) continue;
+    const position = positionMatch(album, track);
+    for (const entry of album.tracks) {
+      if (!entry.id) continue;
+      const score = trackRelevance(entry, track) + (entry === position ? 6 : 0);
+      if (score > 0) {
+        add({ id: entry.id, title: entry.title, artist: entry.artist, album: album.title,
+          durationMs: entry.durationMs, format: "m4a", bitrate: null, music: entry.music }, score);
+      }
+    }
+  }
+  return [...results.values()]
+    .sort((left, right) => right.score - left.score)
+    .slice(0, maxResults)
+    .map(({ result: { id, title, artist, album, durationMs, format, bitrate, music } }) => ({
       id, title, artist, album, durationMs, format, bitrate, data: { id, music },
     }));
 }
@@ -226,22 +572,25 @@ function fileTitle(value) {
     .replace(/^[. ]+|[. ]+$/g, "").slice(0, 120) || "YouTube audio";
 }
 
-async function download({ result, directory }) {
-  const id = result?.data?.id;
+async function downloadVideo(id, music, directory, name, timeout = downloadTimeout) {
   if (typeof id !== "string" || !videoId.test(id)) throw new Error("This result has no YouTube video.");
-  const host = result.data.music ? "music.youtube.com" : "www.youtube.com";
-  const video = { id, url: `https://${host}/watch?v=${id}` };
-  const name = fileTitle(`${result.artist} - ${result.title}`);
-  await ytdlp(video, [
+  const host = music ? "music.youtube.com" : "www.youtube.com";
+  await ytdlp({ kind: "video", url: `https://${host}/watch?v=${id}` }, [
     "--no-progress", "--match-filters", "live_status = not_live",
     "--match-filters", "live_status = was_live",
     "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a",
     "-o", join(directory, `${name}.%(ext)s`),
-  ], downloadTimeout);
+  ], timeout);
   const file = `${name}.m4a`;
   if (!(await stat(join(directory, file)).catch(() => null))?.size) {
     throw new Error("No audio was downloaded. Choose an available, recorded YouTube video.");
   }
+  return file;
+}
+
+async function download({ result, directory }) {
+  const file = await downloadVideo(result?.data?.id, result?.data?.music, directory,
+    fileTitle(`${result.artist} - ${result.title}`));
   return { path: file };
 }
 
@@ -260,22 +609,23 @@ async function test({ settings, dataFolder }) {
     throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
   }
 
-  const { videos, invalid, extra } = savedLinks(settings.links);
+  const { videos, albums, invalid, extra } = savedLinks(settings.links);
   if (invalid.length) {
-    throw new Error(`Not a single-video YouTube link: ${invalid.slice(0, 3).join(" ").slice(0, 300)}`);
+    throw new Error(`Not a YouTube video, album or playlist link: ${invalid.slice(0, 3).join(" ").slice(0, 300)}`);
   }
   if (extra) throw new Error(`Save up to ${maxLinks} links at a time. Remove ${extra}.`);
   const tools = `yt-dlp ${version.stdout.trim()} and ${ffmpeg.stdout.split("\n")[0]}.`;
-  if (!videos.length) {
+  if (!videos.length && !albums.length) {
     return { message: `${tools} Save a YouTube link, then open Manual Search on a missing track and choose YouTube Import.` };
   }
-  const found = await lookupVideos(dataFolder, videos, { refresh: true });
+  const found = await lookupLinks(dataFolder, [...videos, ...albums], { refresh: true });
   const failed = found.filter(({ error }) => error);
-  const ready = found.filter(({ video }) => video)
-    .map(({ video }) => `${video.artist} – ${video.title}`);
   if (failed.length) {
     throw new Error(`${failed.length} of ${found.length} links can't be used. ${failed[0].id}: ${failed[0].error}`.slice(0, 450));
   }
+  const ready = found.map(({ video, album }) => video
+    ? `${video.artist} – ${video.title}`
+    : `${album.artist} – ${album.title} (${album.tracks.filter(({ id }) => id).length} of ${album.count} videos)`);
   return { message: `${ready.length} ready for Manual Search: ${ready.join("; ")}`.slice(0, 500) };
 }
 
