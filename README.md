@@ -2,7 +2,7 @@
 
 An Aurral plugin that adds YouTube links you choose to **Manual Search**, so you can fill a missing track from a specific video. Aurral downloads, checks, tags and files the audio the same way it does for its other download sources.
 
-> **2.0 beta.** This branch replaces the 1.x job-ID workflow with a download source. It has been tested with fixtures only. Use 1.0.1 from the `main` branch for the released version.
+> **Updating from 1.0.x:** the job-ID field, menu actions and schedule are gone. Paste your links into **YouTube links** and use Manual Search instead. Files the old version staged under `/config/plugin-data/youtube-import/downloads` aren't removed automatically.
 
 ## What gap this plugin fills
 
@@ -36,4 +36,4 @@ YouTube audio is lossy, so the plugin is never offered for quality upgrades. It 
 
 ## AI disclosure
 
-AI tools helped write, review, and document this plugin. Automated tests cover the main workflows using fixtures. Behavior can vary with the versions of Aurral and yt-dlp you run.
+AI tools helped write, review, and document this plugin. Automated tests cover the main workflows using fixtures, and the search, download and Test functions were run against a live Aurral nightly with real YouTube videos. Behavior can vary with the versions of Aurral and yt-dlp you run.
