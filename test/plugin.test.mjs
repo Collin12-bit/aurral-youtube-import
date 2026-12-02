@@ -413,3 +413,19 @@ test("an album is offered only when YouTube credits the requested artist and it 
   assert.deepEqual(await offered(playlist("A Tribute to Pink Floyd", "Tribute Band"),
     release("Tribute Band", "A Tribute to Pink Floyd")), ["Tribute Band – A Tribute to Pink Floyd"]);
 });
+
+test("an album isn't offered when a track's length is outside Aurral's two-second album window", async (t) => {
+  const { dataFolder } = await fixture(t);
+  const settings = { links: albumLink };
+  // The fixture's videos run 201, 240 and 180 seconds.
+  const album = (lengths) => ({ artist: "Band", title: "Record", tracks: ["Song", "Other Song", "Closing Theme"]
+    .map((title, i) => ({ title, trackNumber: i + 1, discNumber: 1, durationMs: lengths[i] })) });
+  const offered = async (lengths) => (await plugin.downloadSource.searchAlbum({
+    settings, dataFolder, album: album(lengths), upgrade: null })).length;
+  assert.equal(await offered([201_000, 240_000, 180_000]), 1);
+  assert.equal(await offered([202_400, 238_600, 180_000]), 1);
+  assert.equal(await offered([null, 240_000, null]), 1);
+  // A real case: YouTube Music's copy ran about two seconds short on most tracks.
+  assert.equal(await offered([203_300, 240_000, 180_000]), 0);
+  assert.equal(await offered([201_000, 240_000, 177_500]), 0);
+});

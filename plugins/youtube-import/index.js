@@ -638,6 +638,16 @@ function sameRelease(saved, album, tracks) {
   return credited >= tracks.length * 0.8;
 }
 
+// Aurral accepts an album's file for a track only when its length is within
+// two seconds of the track's. YouTube reports whole seconds, so the plugin
+// allows a little less, and offers an album only when every track fits;
+// otherwise Aurral would download it and then refuse every file. YouTube
+// Music's copies often run about two seconds short.
+const albumDurationGap = 1_500;
+
+const outsideAlbumWindow = ({ entry, durationMs }) =>
+  entry.durationMs > 0 && durationMs > 0 && Math.abs(entry.durationMs - durationMs) > albumDurationGap;
+
 // The whole release, track for track, from the requested artist, or nothing.
 function planAlbum(saved, album) {
   const reference = releaseReference(album);
@@ -645,6 +655,13 @@ function planAlbum(saved, album) {
   const { tracks, skipped } = matchAlbumPlaylist(saved.tracks, reference);
   if (skipped || tracks.length !== reference.length) return null;
   if (!sameRelease(saved, album, tracks)) return null;
+  const off = tracks.filter(outsideAlbumWindow);
+  if (off.length) {
+    console.info(`${saved.artist} – ${saved.title} matches every track of ${album.title}, but ${off.length} ` +
+      `${off.length === 1 ? "is" : "are"} more than ${albumDurationGap / 1000}s from the release's length, so the ` +
+      "album isn't offered. Its videos are still offered track by track.");
+    return null;
+  }
   const artist = String(album.artist || saved.artist);
   const title = String(album.title || saved.title);
   const discs = new Set(tracks.map(({ disc }) => disc)).size > 1;
@@ -799,6 +816,11 @@ async function runAlbum(dataFolder, id) {
     if (!current) return;
     Object.assign(current.files.find((entry) => entry.path === file.path), outcome);
     await saveAlbum(dataFolder, current);
+    if (outcome.state === "done") {
+      const wanted = new Set(current.kept ?? current.files.map(({ path }) => path));
+      const finished = current.files.filter(({ path, state: progress }) => wanted.has(path) && progress === "done");
+      console.info(`Album download ${id}: ${finished.length} of ${wanted.size} tracks ready (${file.path}).`);
+    }
   }
 }
 
