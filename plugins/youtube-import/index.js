@@ -554,12 +554,20 @@ async function search({ settings, dataFolder, track, upgrade }) {
       }
     }
   }
-  return [...results.values()]
+  const offered = [...results.values()]
     .sort((left, right) => right.score - left.score)
     .slice(0, maxResults)
     .map(({ result: { id, title, artist, album, durationMs, format, bitrate, music } }) => ({
       id, title, artist, album, durationMs, format, bitrate, data: { id, music },
     }));
+  // Only searches with a likely match are logged, so automatic searches for
+  // every wanted track don't flood the log.
+  const [best] = [...results.values()].sort((left, right) => right.score - left.score);
+  if (best && best.score > 1) {
+    console.info(`Track search for ${track?.artist ?? "?"} – ${track?.title ?? "?"}: offered ${offered.length}, ` +
+      `best ${best.result.artist} – ${best.result.title} (${best.result.id}).`);
+  }
+  return offered;
 }
 
 function fileTitle(value) {
@@ -584,8 +592,10 @@ async function downloadVideo(id, music, directory, name, timeout = downloadTimeo
 }
 
 async function download({ result, directory }) {
+  console.info(`Downloading ${result?.artist} – ${result?.title} (${result?.data?.id}).`);
   const file = await downloadVideo(result?.data?.id, result?.data?.music, directory,
     fileTitle(`${result.artist} - ${result.title}`));
+  console.info(`Downloaded ${file}; Aurral checks and files it next.`);
   return { path: file };
 }
 
