@@ -1,35 +1,34 @@
 # YouTube Import for Aurral
 
-An Aurral plugin that downloads audio from a single YouTube or YouTube Music video. It can fill a missing track by job ID or stage an M4A. **Aurral Nightly is currently required for either import workflow.** The latest stable release, [v3.2.0](https://github.com/lklynet/aurral/releases/tag/v3.2.0), shipped before **File on disk** and its import API. Saving an M4A with the job ID blank also works on stable.
+An Aurral plugin that adds YouTube links you choose to **Manual Search**, so you can fill a missing track from a specific video. Aurral downloads, checks, tags and files the audio the same way it does for its other download sources.
 
-## What gaps this plugin fills
+> **2.0 beta.** This branch replaces the 1.x job-ID workflow with a download source. It has been tested with fixtures only. Use 1.0.1 from the `main` branch for the released version.
 
-Aurral's yt-dlp search can miss a recording even when you already have its YouTube link. Aurral closed the request for pasted links in Manual Search and suggested **File on disk**. This plugin downloads the audio on the Aurral server and hands it to the existing file import, so you can fill the missing track without obtaining and transferring the audio separately. [Closed upstream request](https://github.com/lklynet/aurral/issues/2400)
+## What gap this plugin fills
+
+Aurral's own yt-dlp search can miss a recording even when you already have its YouTube link. Aurral closed the request for pasted links in Manual Search ([lklynet/aurral#2400](https://github.com/lklynet/aurral/issues/2400)). This plugin offers those links as Manual Search results instead.
 
 ## Install
 
 For Docker, use `ghcr.io/lklynet/aurral:nightly`, which includes yt-dlp and FFmpeg.
 
 1. In **Settings → Plugins**, install from `https://github.com/Collin12-bit/aurral-youtube-import`.
-2. Select **YouTube Import** and enable it. Enable **Aurral API** access for direct import by job ID. Aurral supplies the credential automatically and grants the plugin administrator API access.
+2. Select **YouTube Import** and enable it, including its **Download source** capability.
 
-## Download or import
+## Fill a missing track
 
-In **Settings → Plugins → YouTube Import**, save an individual video URL. The plugin accepts YouTube watch, Shorts, embed, and live-page links, `youtu.be` links, and YouTube Music watch links. Playlists and active or upcoming streams are rejected. Available recordings of past streams can be downloaded.
+1. In **Settings → Plugins → YouTube Import**, paste one or more single-video YouTube or YouTube Music links into **YouTube links**, separated by spaces, and save. Click **Test** to check that each link can be read.
+2. In **Wanted → Missing**, open **Manual Search** on the track, choose **YouTube Import**, and pick the video.
 
-- **Import into a specific track.** In **Wanted → Missing**, click the track's **ⓘ** button and copy the **ID** at the bottom. Paste it into **Missing-track job ID**. The plugin checks that the job can be imported before it downloads.
-- **Stage audio for manual import.** Leave the ID blank. In **Manual Search → File on disk**, select the M4A under `/config/plugin-data/youtube-import/downloads`. If you set `FILE_BROWSE_ROOTS` and the folder is hidden, enter the full file path or add the folder to your browse roots. Substitute your Aurral data path for `/config` if needed.
+Aurral accepts a Manual Search pick even if the video's title or artist differs from the track. It still rejects files that aren't readable audio or are too small for their length.
 
-The plugin uses these entry points because Aurral's plugin API provides no custom fields or actions inside Manual Search or on a missing track:
+The plugin accepts YouTube watch, Shorts, embed and live-page links, `youtu.be` links, and YouTube Music watch links, up to 25 at a time. Playlists, and live or upcoming streams, are rejected. Remove links once you've used them.
 
-- **Run immediately.** Use **Download saved YouTube link** from the track's Library album menu. The plugin checks that a saved job belongs to that album. If the album isn't in the Library, use **Download YouTube audio** from a playlist menu.
-- **Run automatically.** Turn on **Download saved link automatically** and keep Aurral's **schedule** capability enabled. Aurral checks about every 15 minutes. Saving settings doesn't start a run. The capability lets Aurral run scheduled checks, and the plugin switch lets a check download the saved link. Click **Test** to see the last result before changing the URL or job ID.
+## Automatic searches
 
-Aurral records imports in **Activity**. A completed saved request is skipped on later checks. To queue another, change the URL or job ID. After a failed run, the schedule waits at least an hour before retrying, doubles the delay after the next failure, and stops after three failures for the same saved request. A successful menu action clears the failure state. Changing the video or job ID starts a fresh request.
+Aurral searches every enabled download source automatically for wanted tracks, including this one. The plugin returns your saved links with the artist, title, album and length YouTube reports, and Aurral's matcher decides whether one fits the track. A saved link can therefore fill a missing track without Manual Search when it clearly matches. Video details are cached for seven days, and a link that can't be read is retried after an hour. To use it only as a last resort, give it a higher **Priority** number than your other sources under **Advanced** on the plugin's page. Sources with a lower number are searched first.
 
-Aurral copies imported audio into the Library. The plugin removes its own automatic-import copy after success or when Aurral reports the target already filled. Failed automatic imports retain their staged copy for retry. Files staged for manual import stay available for seven days, then the plugin's next scheduled check removes them. Reusing a staged file refreshes its age. Abandoned automatic-import copies and interrupted download folders are removed after one day. Keep the schedule capability enabled for cleanup.
-
-YouTube audio is lossy. The plugin saves it as AAC in an M4A file, often around 128 kbps. Aurral's manual import can accept a recognized tier even if your quality profile excludes that tier for automatic downloads.
+YouTube audio is lossy, so the plugin is never offered for quality upgrades. It saves AAC in an M4A file, often around 128 kbps.
 
 ## License
 

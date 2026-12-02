@@ -1,11 +1,18 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, join } from "node:path";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-let downloading = false;
+
+const maxLinks = 25;
+const hour = 60 * 60_000;
+const metadataAge = 7 * 24 * hour;
+const failureAge = hour;
+const metadataTimeout = 25_000;
+const downloadTimeout = 25 * 60_000;
+const videoId = /^[A-Za-z0-9_-]{11}$/;
 
 export function parseVideo(value) {
   const input = URL.parse(String(value ?? "").trim());
@@ -18,7 +25,7 @@ export function parseVideo(value) {
       id = pathname === "/watch" ? searchParams.get("v") :
         /^\/(?:shorts|embed|live)\/([\w-]+)\/?$/.exec(pathname)?.[1];
     }
-    if (id && /^[A-Za-z0-9_-]{11}$/.test(id)) {
+    if (id && videoId.test(id)) {
       const host = hostname === "music.youtube.com" ? hostname : "www.youtube.com";
       return { id, url: `https://${host}/watch?v=${id}` };
     }
@@ -26,12 +33,29 @@ export function parseVideo(value) {
   throw new Error("Enter a link to one YouTube or YouTube Music video.");
 }
 
-async function downloadCommand(video, args, timeout) {
+// The setting holds any number of links separated by spaces, commas or new
+// lines. Invalid entries are reported by Test and skipped by searches, so one
+// typo doesn't fail every automatic search.
+export function savedLinks(value) {
+  const videos = new Map();
+  const invalid = [];
+  for (const entry of String(value ?? "").split(/[\s,]+/).filter(Boolean)) {
+    try {
+      const video = parseVideo(entry);
+      if (!videos.has(video.id)) videos.set(video.id, video);
+    } catch {
+      invalid.push(entry);
+    }
+  }
+  return { videos: [...videos.values()].slice(0, maxLinks), invalid, extra: Math.max(0, videos.size - maxLinks) };
+}
+
+async function ytdlp(video, args, timeout) {
   try {
     return await exec("yt-dlp", [
       "--ignore-config", "--no-playlist", "--js-runtimes", `node:${process.execPath}`,
       ...args, "--", video.url,
-    ], { timeout, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024 });
+    ], { timeout, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 });
   } catch (error) {
     if (error.code === "ENOENT") throw new Error("Install yt-dlp on the Aurral server.");
     if (error.killed) throw new Error("YouTube took too long to respond.");
@@ -41,347 +65,199 @@ async function downloadCommand(video, args, timeout) {
       throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
     }
     if (/sign in|not a bot/i.test(diagnostic)) throw new Error("YouTube requires sign-in for this video.");
+    if (/video unavailable|private video|removed/i.test(diagnostic)) throw new Error("This video is unavailable.");
     throw new Error("yt-dlp could not read or download this video. Check yt-dlp and FFmpeg on the Aurral server.");
   }
 }
 
-function fileTitle(value) {
-  return value.trim().replace(/[^\p{L}\p{N} ._()&'-]+/gu, "_")
-    .replace(/^[. ]+|[. ]+$/g, "").slice(0, 60) || "YouTube audio";
+const promo = /\s*[([](?:official\s+)?(?:music\s+video|video|audio|lyrics?(?:\s+video)?|visuali[sz]er|hd|4k|hq)[)\]]\s*$/i;
+const comparable = (value) => String(value ?? "").normalize("NFKC").toLowerCase()
+  .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+function channelArtist(channel) {
+  return String(channel ?? "").replace(/\s*-\s*topic$/i, "").replace(/\s*vevo$/i, "")
+    .replace(/\s+official$/i, "").trim();
 }
 
-async function readReceipt(file) {
-  return readFile(file, "utf8").catch((error) => {
-    if (error.code === "ENOENT") return "";
-    throw error;
-  });
-}
-
-async function aurralRequest(api, route, body, { timeout = body ? 250_000 : 10_000, allowNotFound = false } = {}) {
-  const signal = AbortSignal.timeout(timeout);
-  let response;
-  let result;
-  try {
-    response = await fetch(api.url + route, {
-      method: body ? "POST" : "GET",
-      headers: { "X-Api-Key": api.key, ...(body && { "Content-Type": "application/json" }) },
-      body: body && JSON.stringify(body),
-      redirect: "error",
-      signal,
-    });
-    const raw = await response.text();
-    try {
-      result = JSON.parse(raw);
-    } catch {
-      result = null;
+// Report what YouTube says the video is, so Aurral's matcher judges it like
+// any other result. YouTube Music fills track, artist and album. A plain video
+// is usually "Artist - Title (Official Video)" on the artist's channel.
+export function describeVideo(info) {
+  const channel = channelArtist(info.channel || info.uploader);
+  const artists = Array.isArray(info.artists) && info.artists.length ? info.artists.join(", ") : "";
+  let artist = String(artists || info.artist || info.creator || "").trim();
+  let title = String(info.track || "").trim();
+  if (!title) {
+    title = String(info.title || "").trim();
+    while (promo.test(title)) title = title.replace(promo, "");
+    const split = /^(.+?)\s+[-–—]\s+(.+)$/.exec(title);
+    if (split && !artist) {
+      const [, left, right] = split;
+      if (!channel || comparable(left).includes(comparable(channel)) ||
+          comparable(channel).includes(comparable(left))) {
+        artist = left.trim();
+        title = right.trim();
+      }
     }
-  } catch (error) {
-    console.warn(`Aurral request failed: ${error.message}`);
-    const next = body ? " Check the track before retrying." : "";
-    throw new Error(signal.aborted || error.name === "TimeoutError" || error.name === "AbortError"
-      ? `Aurral did not respond in time.${next}`
-      : `Could not reach Aurral.${next}`);
   }
-  if (allowNotFound && response.status === 404 && result?.error === "Track not found") return null;
-  if (!response.ok) {
-    if (response.status >= 500 && result?.message) console.warn(result.message);
-    throw new Error(result?.error || result?.message || `Aurral answered HTTP ${response.status}.`);
-  }
-  if (result === null) throw new Error("Aurral returned an unreadable response.");
-  return result;
+  return {
+    id: String(info.id),
+    title: title || String(info.title || "YouTube video").trim(),
+    artist: artist || channel || "Unknown artist",
+    album: String(info.album || "").trim() || null,
+    durationMs: Number(info.duration) > 0 ? Math.round(Number(info.duration) * 1000) : null,
+    format: "m4a",
+    bitrate: Number(info.abr) > 0 ? Math.round(Number(info.abr)) : null,
+    music: info.webpage_url_domain === "music.youtube.com" || Boolean(info.track),
+  };
 }
 
-async function findAudio(directory, video) {
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  });
-  const entry = entries.find((item) => item.isFile() &&
-    item.name.startsWith(`[${video.id}] `) && item.name.endsWith(".m4a"));
-  return entry && join(directory, entry.name);
+async function fetchVideo(video) {
+  const { stdout } = await ytdlp(video, [
+    "--skip-download", "--dump-single-json", "-f", "bestaudio[ext=m4a]/bestaudio",
+  ], metadataTimeout);
+  const info = JSON.parse(stdout);
+  if (["is_live", "is_upcoming", "post_live"].includes(info.live_status)) {
+    throw new Error("Live and upcoming streams can't be downloaded until YouTube finishes processing them.");
+  }
+  return describeVideo({ ...info, id: video.id });
 }
 
-async function stageAudio(video, dataFolder, directory) {
-  await mkdir(directory, { recursive: true });
-  const existing = await findAudio(directory, video);
-  if (existing) {
-    const now = new Date();
-    await utimes(existing, now, now);
-    await utimes(directory, now, now);
-    return existing;
-  }
+const cacheFile = (dataFolder) => join(dataFolder, "videos.json");
 
-  const manualCopy = directory !== join(dataFolder, "downloads") &&
-    await findAudio(join(dataFolder, "downloads"), video);
-  const staging = await mkdtemp(join(dataFolder, "youtube-"));
+async function readCache(dataFolder) {
   try {
-    const audio = join(staging, "track.m4a");
-    if (manualCopy) {
-      const file = join(directory, basename(manualCopy));
-      await copyFile(manualCopy, audio);
-      await rename(audio, file);
-      return file;
-    }
-    const { stdout } = await downloadCommand(video, [
-      "--no-progress", "--match-filters", "live_status = not_live",
-      "--match-filters", "live_status = was_live",
-      "--print", "after_move:%(title)s", "-f", "bestaudio[ext=m4a]/bestaudio",
-      "-x", "--audio-format", "m4a", "-o", join(staging, "track.%(ext)s"),
-    ], 5 * 60_000);
-    if (!(await stat(audio).catch(() => null))?.size) {
-      throw new Error("No audio was downloaded. Choose an available, recorded YouTube video.");
-    }
-    const file = join(directory, `[${video.id}] ${fileTitle(stdout)}.m4a`);
-    await rename(audio, file);
-    return file;
-  } finally {
-    await rm(staging, { recursive: true, force: true }).catch(console.error);
-  }
-}
-
-const sameName = (left, right) =>
-  Boolean(left && right && left.trim().toLowerCase() === right.trim().toLowerCase());
-
-function isJobAlbum(job, album) {
-  if (job.albumMbid && [album.mbid, album.releaseGroupMbid].includes(job.albumMbid)) return true;
-  return sameName(job.albumName, album.title) && sameName(job.artistName, album.artist);
-}
-
-const hour = 60 * 60_000;
-const maxFailures = 3;
-const manualFile = /^\[[A-Za-z0-9_-]{11}\] .+\.m4a$/u;
-function requestKey(settings) {
-  const jobId = String(settings.jobId ?? "").trim();
-  const url = String(settings.url ?? "").trim();
-  try {
-    return JSON.stringify([jobId, parseVideo(url).id]);
+    const cache = JSON.parse(await readFile(cacheFile(dataFolder), "utf8"));
+    return cache && typeof cache === "object" && !Array.isArray(cache) ? cache : {};
   } catch {
-    return JSON.stringify([jobId, url]);
+    return {};
   }
 }
 
-async function readCompletions(dataFolder, status) {
-  if (status?.completed) return status.completed;
-  const [download, importJob] = await Promise.all([
-    readReceipt(join(dataFolder, "last-download")),
-    readReceipt(join(dataFolder, "last-import")),
-  ]);
-  return { download, importJob };
-}
-
-async function removeLegacyReceipts(dataFolder) {
-  await Promise.all(["last-download", "last-import"].map((name) =>
-    rm(join(dataFolder, name), { force: true }).catch((error) => {
-      console.warn(`Could not remove legacy YouTube Import receipt ${name}: ${error.message}`);
-    })));
-}
-
-async function saveStatus(file, value) {
-  const temporary = `${file}.${randomUUID()}`;
+async function writeCache(dataFolder, cache) {
+  await mkdir(dataFolder, { recursive: true });
+  const temporary = `${cacheFile(dataFolder)}.${randomUUID()}`;
   try {
-    await writeFile(temporary, JSON.stringify(value));
-    await rename(temporary, file);
-    await removeLegacyReceipts(dirname(file));
+    await writeFile(temporary, JSON.stringify(cache));
+    await rename(temporary, cacheFile(dataFolder));
   } finally {
     await rm(temporary, { force: true });
   }
 }
 
-async function readStatus(file) {
-  try {
-    const raw = await readReceipt(file);
-    if (!raw) return null;
-    const status = JSON.parse(raw);
-    if (typeof status?.key !== "string" || typeof status.message !== "string" ||
-        !Number.isInteger(status.failures) || status.failures < 0 ||
-        (status.failures > 0 && !Number.isFinite(status.retryAt)) ||
-        (status.completed !== undefined &&
-          (typeof status.completed?.download !== "string" || typeof status.completed?.importJob !== "string"))) {
-      throw new Error("Invalid status record");
+const inflight = new Map();
+
+// Automatic searches call the plugin for every wanted track, so video details
+// are kept in the data folder. Failures are kept for an hour so a dead link
+// doesn't slow every search.
+export async function lookupVideos(dataFolder, videos, { refresh = false } = {}) {
+  const cache = await readCache(dataFolder);
+  const now = Date.now();
+  let changed = Object.keys(cache).some((id) => !videos.some((video) => video.id === id));
+  const entries = await Promise.all(videos.map(async (video) => {
+    const cached = cache[video.id];
+    const age = now - Number(cached?.checkedAt || 0);
+    if (!refresh && cached && age < (cached.error ? failureAge : metadataAge)) {
+      return [video.id, cached];
     }
-    const [jobId, url] = JSON.parse(status.key);
-    return { ...status, key: requestKey({ jobId, url }) };
-  } catch (error) {
-    console.warn(`Ignoring unreadable YouTube Import status: ${error.message}`);
-    return null;
-  }
-}
-
-async function prune(directory, age, matches) {
-  const entries = await readdir(directory, { withFileTypes: true }).catch((error) => {
-    if (error.code !== "ENOENT") console.warn(`Could not scan YouTube staging: ${error.message}`);
-    return [];
-  });
-  const cutoff = Date.now() - age;
-  for (const entry of entries) {
-    if (!matches(entry)) continue;
-    const file = join(directory, entry.name);
-    try {
-      if ((await stat(file)).mtimeMs < cutoff) {
-        await rm(file, { recursive: entry.isDirectory(), force: true });
-      }
-    } catch (error) {
-      if (error.code !== "ENOENT") console.warn(`Could not clean YouTube staging: ${error.message}`);
+    changed = true;
+    if (!inflight.has(video.id)) {
+      inflight.set(video.id, fetchVideo(video)
+        .then((details) => ({ checkedAt: Date.now(), video: details }))
+        .catch((error) => ({ checkedAt: Date.now(), error: error.message }))
+        .finally(() => inflight.delete(video.id)));
     }
-  }
-}
-
-async function findJob(api, jobId) {
-  if (!api) throw new Error("Enable Aurral API access to import into a missing track.");
-  const failed = await aurralRequest(api, "/playlists/jobs?status=failed");
-  const job = failed.find((entry) => entry.id === jobId);
-  if (job && !job.upgradeForJobId && job.monitored !== false) return job;
-
-  const files = await aurralRequest(api, `/playlists/jobs/${encodeURIComponent(jobId)}/files`, undefined, {
-    allowNotFound: true,
-  });
-  if (files === null) {
-    throw new Error("That job ID doesn't exist. Copy it again from the track's ⓘ details in Wanted → Missing.");
-  }
-  if (Array.isArray(files.paths) && files.paths.length) return { id: jobId, status: "done" };
-  if (job?.upgradeForJobId) {
-    throw new Error("That job is a quality upgrade. Use the ID of a missing track instead.");
-  }
-  if (job?.monitored === false) {
-    throw new Error("That track is unmonitored. Enable monitoring in Aurral before trying again.");
-  }
-  throw new Error("That track isn't in Wanted → Missing right now. Check its status in Aurral and try again later.");
-}
-
-async function runDownload({ settings, dataFolder, api, album }, scheduled, completed) {
-  const video = parseVideo(settings.url);
-  const jobId = String(settings.jobId ?? "").trim();
-  const key = jobId ? JSON.stringify([jobId, video.id]) : video.id;
-  const directory = jobId
-    ? join(dataFolder, "imports", createHash("sha256").update(key).digest("hex"))
-    : join(dataFolder, "downloads");
-  const completeImport = async () => {
-    await rm(directory, { recursive: true, force: true }).catch((error) => {
-      console.warn(`Could not remove completed import staging: ${error.message}`);
+    return [video.id, await inflight.get(video.id)];
+  }));
+  const updated = Object.fromEntries(entries);
+  if (changed) {
+    await writeCache(dataFolder, updated).catch((error) => {
+      console.warn(`Could not save YouTube video details: ${error.message}`);
     });
-  };
-  if ((scheduled || jobId) && completed[jobId ? "importJob" : "download"] === key) {
-    if (jobId) await completeImport();
-    return "This saved request has already been completed.";
   }
-
-  if (!jobId) {
-    const file = await stageAudio(video, dataFolder, directory);
-    return `Audio ready for File on disk: ${file}`;
-  }
-
-  const job = await findJob(api, jobId);
-  if (job.status === "done") {
-    await completeImport();
-    return `Aurral already filled job ${jobId}.`;
-  }
-  if (album && !isJobAlbum(job, album)) {
-    throw new Error("The saved job belongs to a different album. Open that album or update the job ID.");
-  }
-  const title = [job.trackName, job.artistName].filter(Boolean).join(" · ") || job.id;
-  const file = await stageAudio(video, dataFolder, directory);
-  const result = await aurralRequest(api, `/playlists/jobs/${encodeURIComponent(job.id)}/import-file`, { path: file }, { timeout: scheduled ? 180_000 : 250_000 });
-  if (result?.success !== true || result.jobId !== job.id) {
-    throw new Error("Aurral did not confirm the import. Check the track before retrying.");
-  }
-  await completeImport();
-  return `Imported ${title}.`;
+  return videos.map(({ id }) => ({ id, ...updated[id] }));
 }
 
-async function download(input, scheduled = false) {
-  if (downloading) {
-    if (scheduled) return;
-    throw new Error("A YouTube download or import is already running.");
-  }
-  downloading = true;
-  try {
-    if (scheduled) {
-      await Promise.all([
-        prune(join(input.dataFolder, "downloads"), 7 * 24 * hour,
-          (entry) => entry.isFile() && manualFile.test(entry.name)),
-        prune(join(input.dataFolder, "imports"), 24 * hour,
-          (entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name)),
-        prune(input.dataFolder, 24 * hour,
-          (entry) => entry.isDirectory() && /^youtube-[A-Za-z0-9]{6}$/.test(entry.name)),
-      ]);
-      if (!input.settings.downloadOnSchedule || !String(input.settings.url ?? "").trim()) return;
-    }
-    const statusFile = join(input.dataFolder, "last-status.json");
-    const key = requestKey(input.settings);
-    const previous = await readStatus(statusFile);
-    const failures = previous?.key === key ? previous.failures : 0;
-    if (scheduled && (failures >= maxFailures || (failures && previous.retryAt > Date.now()))) return;
-    if (scheduled && previous?.key === key && !failures && previous.completed) {
-      await removeLegacyReceipts(input.dataFolder);
-      return;
-    }
-
-    const completed = await readCompletions(input.dataFolder, previous);
-    let message;
-    try {
-      message = await runDownload(input, scheduled, completed);
-    } catch (error) {
-      await saveStatus(statusFile, {
-        key, message: error.message, failures: Math.min(maxFailures, failures + 1),
-        retryAt: Date.now() + hour * 2 ** failures, completed,
-      }).catch((writeError) => console.warn(`Could not save YouTube Import status: ${writeError.message}`));
-      throw error;
-    }
-    const [jobId, videoId] = JSON.parse(key);
-    completed[jobId ? "importJob" : "download"] = jobId ? key : videoId;
-    await saveStatus(statusFile, { key, message, failures: 0, completed });
-    console.info(message);
-    return { message: message.slice(0, 500) };
-  } finally {
-    downloading = false;
-  }
+function relevance(result, track) {
+  const want = comparable(track?.title);
+  const have = comparable(result.title);
+  if (!want || !have) return 0;
+  if (want === have) return 2;
+  return have.includes(want) || want.includes(have) ? 1 : 0;
 }
 
-async function test({ settings, dataFolder, api }) {
+async function search({ settings, dataFolder, track, upgrade }) {
+  // YouTube audio is lossy AAC, so it is never offered as a quality upgrade.
+  if (upgrade) return [];
+  const { videos } = savedLinks(settings.links);
+  if (!videos.length) return [];
+  const found = await lookupVideos(dataFolder, videos);
+  return found.flatMap(({ video }) => video ? [video] : [])
+    .sort((left, right) => relevance(right, track) - relevance(left, track))
+    .map(({ id, title, artist, album, durationMs, format, bitrate, music }) => ({
+      id, title, artist, album, durationMs, format, bitrate, data: { id, music },
+    }));
+}
+
+function fileTitle(value) {
+  return String(value ?? "").trim().replace(/[^\p{L}\p{N} ._()&'-]+/gu, "_")
+    .replace(/^[. ]+|[. ]+$/g, "").slice(0, 120) || "YouTube audio";
+}
+
+async function download({ result, directory }) {
+  const id = result?.data?.id;
+  if (typeof id !== "string" || !videoId.test(id)) throw new Error("This result has no YouTube video.");
+  const host = result.data.music ? "music.youtube.com" : "www.youtube.com";
+  const video = { id, url: `https://${host}/watch?v=${id}` };
+  const name = fileTitle(`${result.artist} - ${result.title}`);
+  await ytdlp(video, [
+    "--no-progress", "--match-filters", "live_status = not_live",
+    "--match-filters", "live_status = was_live",
+    "-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a",
+    "-o", join(directory, `${name}.%(ext)s`),
+  ], downloadTimeout);
+  const file = `${name}.m4a`;
+  if (!(await stat(join(directory, file)).catch(() => null))?.size) {
+    throw new Error("No audio was downloaded. Choose an available, recorded YouTube video.");
+  }
+  return { path: file };
+}
+
+async function test({ settings, dataFolder }) {
   const options = { timeout: 10_000, maxBuffer: 512 * 1024 };
-  const [ytdlp, ffmpeg, help] = await Promise.all([
+  const [version, ffmpeg, help] = await Promise.all([
     exec("yt-dlp", ["--ignore-config", "--version"], options).catch(() => {
       throw new Error("Install or update yt-dlp on the Aurral server.");
     }),
     exec("ffmpeg", ["-version"], options).catch(() => {
       throw new Error("Install FFmpeg on the Aurral server.");
     }),
-    exec("yt-dlp", ["--ignore-config", "--help"], options),
+    exec("yt-dlp", ["--ignore-config", "--help"], options).catch(() => ({ stdout: "" })),
   ]);
-  if (!help.stdout.includes("--js-runtimes")) throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
-
-  const url = String(settings.url ?? "").trim();
-  const jobId = String(settings.jobId ?? "").trim();
-  if (url || jobId) parseVideo(url);
-  let message = `yt-dlp ${ytdlp.stdout.trim()} and ${ffmpeg.stdout.split("\n")[0]}. `;
-  const status = await readStatus(join(dataFolder, "last-status.json"));
-  if (status?.key === requestKey(settings)) {
-    if (!status.failures) message += status.message;
-    else {
-      const next = status.failures >= maxFailures ? "Automatic retries stopped." :
-        `Next retry no earlier than ${new Date(status.retryAt).toISOString()}.`;
-      throw new Error(`${status.message.slice(0, 350)} ${next} Use a menu action to retry now.`);
-    }
-  } else if (jobId) {
-    const job = await findJob(api, jobId);
-    message += job.status === "done" ? "Aurral already filled this track." : `Target: ${job.trackName || job.id}.`;
-  } else {
-    message += url ? "The saved video URL is valid." : "Enter a YouTube URL to download audio.";
+  if (!help.stdout.includes("--js-runtimes")) {
+    throw new Error("Update yt-dlp to a version that supports --js-runtimes.");
   }
-  return { message: message.slice(0, 500) };
+
+  const { videos, invalid, extra } = savedLinks(settings.links);
+  if (invalid.length) {
+    throw new Error(`Not a single-video YouTube link: ${invalid.slice(0, 3).join(" ").slice(0, 300)}`);
+  }
+  if (extra) throw new Error(`Save up to ${maxLinks} links at a time. Remove ${extra}.`);
+  const tools = `yt-dlp ${version.stdout.trim()} and ${ffmpeg.stdout.split("\n")[0]}.`;
+  if (!videos.length) {
+    return { message: `${tools} Save a YouTube link, then open Manual Search on a missing track and choose YouTube Import.` };
+  }
+  const found = await lookupVideos(dataFolder, videos, { refresh: true });
+  const failed = found.filter(({ error }) => error);
+  const ready = found.filter(({ video }) => video)
+    .map(({ video }) => `${video.artist} – ${video.title}`);
+  if (failed.length) {
+    throw new Error(`${failed.length} of ${found.length} links can't be used. ${failed[0].id}: ${failed[0].error}`.slice(0, 450));
+  }
+  return { message: `${ready.length} ready for Manual Search: ${ready.join("; ")}`.slice(0, 500) };
 }
 
 export default {
   test,
-  async scheduled(input) {
-    try {
-      await download(input, true);
-    } catch (error) {
-      console.warn(error.message);
-    }
-  },
-  actions: {
-    downloadAudio: download,
-    downloadFromAlbum: download,
-  },
+  downloadSource: { search, download },
 };

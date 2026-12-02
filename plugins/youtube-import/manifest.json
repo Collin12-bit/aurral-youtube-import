@@ -1,9 +1,9 @@
 {
   "id": "youtube-import",
   "name": "YouTube Import",
-  "version": "1.0.1",
+  "version": "2.0.0-beta.1",
   "api": 1,
-  "description": "Download YouTube audio and optionally import it into a specific missing Aurral job.",
+  "description": "Adds YouTube links you save to Manual Search, so you can fill a missing track from a specific video.",
   "repository": "https://github.com/Collin12-bit/aurral-youtube-import",
   "uses": [
     "YouTube",
@@ -11,41 +11,17 @@
   ],
   "settings": [
     {
-      "key": "url",
-      "label": "YouTube or YouTube Music URL",
+      "key": "links",
+      "label": "YouTube links",
       "type": "text",
-      "help": "Save a single video URL. Use the schedule below or Download YouTube audio in a playlist menu."
-    },
-    {
-      "key": "jobId",
-      "label": "Missing-track job ID (optional)",
-      "type": "text",
-      "help": "Enter the exact missing job ID to import automatically. Leave blank to save audio for File on disk."
-    },
-    {
-      "key": "downloadOnSchedule",
-      "label": "Download saved link automatically",
-      "type": "boolean",
-      "help": "Checks the saved link every 15 minutes. If a job ID is set, the plugin imports the audio into that missing track."
+      "help": "One or more single-video YouTube or YouTube Music links, separated by spaces. Then open Manual Search on a missing track and choose YouTube Import."
     }
   ],
-  "actions": [
-    {
-      "id": "downloadAudio",
-      "label": "Download YouTube audio",
-      "target": "playlist",
-      "admin": true,
-      "background": true
-    },
-    {
-      "id": "downloadFromAlbum",
-      "label": "Download saved YouTube link",
-      "target": "album",
-      "admin": true,
-      "background": true
-    }
-  ],
-  "schedule": "15m",
   "test": true,
-  "apiAccess": true
+  "actions": [],
+  "events": [],
+  "downloadSource": {},
+  "importList": null,
+  "schedule": null,
+  "apiAccess": false
 }
