@@ -260,17 +260,15 @@ test("neighbors place repeated titles, durations break ties, and a gap is tolera
   assert.equal(matchAlbumPlaylist(candidates.slice(1), timed).tracks.length, 0);
 });
 
-test("a complete playlist in album order fills retitled tracks whose lengths agree", () => {
+test("a complete playlist in album order still leaves retitled tracks to review", () => {
   const titles = ["Opening", "Second anchor", "Third anchor", "Fourth anchor", "Closing anchor",
     "Translated title", "Night, Op. 48", "Another translation"];
   const source = [...titles.slice(0, 5), "Other language", "Romance, Op. 44", "Different language"];
-  const entries = source.map((title, i) => entry(title, i, { durationMs: i === 7 ? 200_000 : 120_000 }));
+  const entries = source.map((title, i) => entry(title, i, { durationMs: 120_000 }));
   const timed = titles.map((title, i) => ({ title, number: i + 1, disc: 1, durationMs: 120_000 }));
   const result = matchAlbumPlaylist(entries, timed);
-  assert.deepEqual(result.tracks.map(({ number }) => number), [1, 2, 3, 4, 5, 6]);
-  assert.equal(result.tracks[5].reason, "album order and duration");
-  assert.equal(matchAlbumPlaylist([entries[1], entries[2], entries[0], ...entries.slice(3)], timed).tracks.length, 5);
-  assert.equal(matchAlbumPlaylist(entries.slice(0, 7), timed).tracks.length, 5);
+  assert.deepEqual([result.tracks.map(({ number }) => number), result.skipped], [[1, 2, 3, 4, 5], 3]);
+  assert.ok(result.tracks.every(({ reason }) => reason === "title and duration"));
 });
 
 test("search offers a saved album's videos only for tracks they could be", async (t) => {
@@ -337,4 +335,47 @@ test("multi-disc albums are listed in disc folders", async (t) => {
   const { pending } = await plugin.downloadSource.downloadAlbum({ settings, dataFolder, result, album, directory: folder });
   assert.deepEqual((await plugin.downloadSource.listFiles({ dataFolder, id: pending })).map(({ path }) => path),
     ["Band/Record/CD1/01 - Song.m4a", "Band/Record/CD1/02 - Other Song.m4a", "Band/Record/CD2/01 - Closing Theme.m4a"]);
+});
+
+test("an unrelated title is never filled by position and length alone", async (t) => {
+  // Three titles match and the fourth is a different song with the right
+  // position and length. Tagging it as the release's track would hide the swap.
+  const titles = ["Opening", "Second Song", "Third Song", "Closing Theme"];
+  const entries = [...titles.slice(0, 3), "Completely Unrelated Song"]
+    .map((title, i) => entry(title, i, { durationMs: 120_000 }));
+  const timed = titles.map((title, i) => ({ title, number: i + 1, disc: 1, durationMs: 120_000 }));
+  const result = matchAlbumPlaylist(entries, timed);
+  assert.deepEqual([result.tracks.map(({ number }) => number), result.skipped], [[1, 2, 3], 1]);
+
+  // The album isn't offered, and the track search shows the video under its
+  // own title for the person to judge.
+  const { folder, dataFolder } = await fixture(t);
+  const swapped = JSON.parse(albumJson);
+  swapped.entries[3].title = "Completely Unrelated Song";
+  swapped.entries.splice(2, 1);
+  await writeFile(join(folder, "bin", "yt-dlp"), (await readFile(join(folder, "bin", "yt-dlp"), "utf8"))
+    .replace(albumJson, JSON.stringify(swapped)));
+  const settings = { links: albumLink };
+  const album = { artist: "Band", title: "Record", tracks: ["Song", "Other Song", "Closing Theme"]
+    .map((title, i) => ({ title, trackNumber: i + 1, discNumber: 1, durationMs: [201_000, 240_000, 180_000][i] })) };
+  assert.deepEqual(await plugin.downloadSource.searchAlbum({ settings, dataFolder, album, upgrade: null }), []);
+  const [suggestion] = await plugin.downloadSource.search({ settings, dataFolder, upgrade: null,
+    track: { title: "Closing Theme", album: "Record", trackNumber: 3, durationMs: 180_000 } });
+  assert.equal(suggestion.title, "Completely Unrelated Song");
+});
+
+test("looking up some links keeps the cached details of the others", async (t) => {
+  const { dataFolder, callCount } = await fixture(t);
+  const settings = { links: `${watch} ${albumLink}` };
+  const track = { title: "Other Song" };
+  await plugin.downloadSource.search({ settings, dataFolder, track, upgrade: null });
+  assert.equal(await callCount(), 2);
+  const album = { artist: "Band", title: "Record", tracks: ["Song", "Other Song", "Closing Theme"]
+    .map((title, i) => ({ title, trackNumber: i + 1, discNumber: 1 })) };
+  const [result] = await plugin.downloadSource.searchAlbum({ settings, dataFolder, album, upgrade: null });
+  await plugin.downloadSource.downloadAlbum({ settings, dataFolder, result, album, directory: dataFolder });
+  await plugin.downloadSource.search({ settings, dataFolder, track, upgrade: null });
+  assert.equal(await callCount(), 2);
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(dataFolder, "videos.json"), "utf8"))).sort(),
+    [albumId, id].sort());
 });

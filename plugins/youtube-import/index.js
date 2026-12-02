@@ -89,6 +89,11 @@ export function savedLinks(value) {
   };
 }
 
+const savedIds = (settings) => {
+  const { videos, albums } = savedLinks(settings?.links);
+  return [...videos, ...albums].map(({ id }) => id);
+};
+
 async function ytdlp(link, args, timeout) {
   try {
     return await exec("yt-dlp", [
@@ -266,29 +271,39 @@ const inflight = new Map();
 
 // Automatic searches call the plugin for every wanted track, so link details
 // are kept in the data folder. Failures are kept for an hour so a dead link
-// doesn't slow every search.
-export async function lookupLinks(dataFolder, links, { refresh = false } = {}) {
+// doesn't slow every search. A call looks up only the links it needs, so new
+// details are merged into the cache, and only links that are no longer saved
+// (`saved`, the ids of every saved link) are dropped.
+export async function lookupLinks(dataFolder, links, { refresh = false, saved = null } = {}) {
   const cache = await readCache(dataFolder);
   const now = Date.now();
-  let changed = Object.keys(cache).some((id) => !links.some((link) => link.id === id));
+  const fetched = {};
   const entries = await Promise.all(links.map(async (link) => {
     const cached = cache[link.id];
     const age = now - Number(cached?.checkedAt || 0);
     if (!refresh && (cached?.info || cached?.error) && age < (cached.error ? failureAge : metadataAge)) {
       return [link.id, cached];
     }
-    changed = true;
     if (!inflight.has(link.id)) {
       inflight.set(link.id, fetchLink(link)
         .then((info) => ({ checkedAt: Date.now(), info }))
         .catch((error) => ({ checkedAt: Date.now(), error: error.message }))
         .finally(() => inflight.delete(link.id)));
     }
-    return [link.id, await inflight.get(link.id)];
+    fetched[link.id] = await inflight.get(link.id);
+    return [link.id, fetched[link.id]];
   }));
   const updated = Object.fromEntries(entries);
-  if (changed) {
-    await writeCache(dataFolder, updated).catch((error) => {
+  const keep = saved && new Set(saved);
+  const stale = keep ? Object.keys(cache).filter((id) => !keep.has(id)) : [];
+  if (Object.keys(fetched).length || stale.length) {
+    // Read again: a fetch can take a while, and another call may have saved
+    // details meanwhile.
+    const merged = { ...(await readCache(dataFolder)), ...fetched };
+    for (const id of Object.keys(merged)) {
+      if (keep && !keep.has(id)) delete merged[id];
+    }
+    await writeCache(dataFolder, merged).catch((error) => {
       console.warn(`Could not save YouTube link details: ${error.message}`);
     });
   }
@@ -423,8 +438,11 @@ function conflictsWithOrder(entry, track) {
 
 // Pairs an album's tracks (`reference`: disc, number, title and durationMs)
 // with playlist entries (title, durationMs and an id when available). A track
-// is filled only when one entry is clearly its best match, so ambiguous or
-// missing tracks stay unfilled and Aurral searches for them separately.
+// is filled only when one entry's title is clearly its best match, so
+// ambiguous, missing or retitled tracks stay unfilled and Aurral searches for
+// them separately. Position and length alone never fill a track: the album
+// download names and tags each file with the release's title, which would
+// hide a different song in the right place.
 export function matchAlbumPlaylist(entries, reference) {
   const ordered = [...reference].sort((a, b) => a.disc - b.disc || a.number - b.number);
   const titles = ordered.map(({ title }) => titleShape(title));
@@ -476,37 +494,14 @@ export function matchAlbumPlaylist(entries, reference) {
     }
   }
 
-  // A complete playlist in album order: titles and the duration pattern
-  // confirm the edition, so a track whose title differs (a translation, say)
-  // still matches its position when the lengths agree.
-  const aligned = new Set();
-  if (entries.length === ordered.length && entries.every(({ id }) => id)) {
-    const strong = [...matches].filter(([target, source]) => scores[source][target] >= 4);
-    const agreeing = strong.filter(([target, source]) => target === source).length;
-    const close = ordered.filter((track, index) =>
-      durationScore(entries[index].durationMs, track.durationMs) === 1).length;
-    if (agreeing >= Math.max(3, ordered.length / 2) &&
-        agreeing >= strong.length * 0.95 && close >= ordered.length * 0.8) {
-      for (const [target, track] of ordered.entries()) {
-        if (matches.has(target) || used.has(target)) continue;
-        if (durationScore(entries[target].durationMs, track.durationMs) !== 1 ||
-            conflictsWithOrder(entries[target], track)) continue;
-        matches.set(target, target);
-        used.add(target);
-        aligned.add(target);
-      }
-    }
-  }
-
   return {
     tracks: ordered.flatMap((track, target) => {
       if (!matches.has(target)) return [];
       const source = matches.get(target);
       return [{
         ...track, entry: entries[source],
-        reason: aligned.has(target) ? "album order and duration"
-          : contextual.has(target) ? "neighboring tracks"
-            : durationScore(entries[source].durationMs, track.durationMs) === 1 ? "title and duration" : "title",
+        reason: contextual.has(target) ? "neighboring tracks"
+          : durationScore(entries[source].durationMs, track.durationMs) === 1 ? "title and duration" : "title",
       }];
     }),
     skipped: ordered.length - matches.size,
@@ -537,7 +532,7 @@ async function search({ settings, dataFolder, track, upgrade }) {
   if (upgrade) return [];
   const { videos, albums } = savedLinks(settings.links);
   if (!videos.length && !albums.length) return [];
-  const found = await lookupLinks(dataFolder, [...videos, ...albums]);
+  const found = await lookupLinks(dataFolder, [...videos, ...albums], { saved: savedIds(settings) });
   const results = new Map();
   const add = (result, score) => {
     if (!results.has(result.id) || results.get(result.id).score < score) results.set(result.id, { result, score });
@@ -637,7 +632,7 @@ async function searchAlbum({ settings, dataFolder, album, upgrade }) {
   if (upgrade) return [];
   const { albums } = savedLinks(settings.links);
   if (!albums.length || !releaseReference(album).length) return [];
-  const found = await lookupLinks(dataFolder, albums);
+  const found = await lookupLinks(dataFolder, albums, { saved: savedIds(settings) });
   return found.flatMap((link) => {
     const plan = link.album && planAlbum(link.album, album);
     return plan ? [{
@@ -828,7 +823,7 @@ async function test({ settings, dataFolder }) {
   if (!videos.length && !albums.length) {
     return { message: `${tools} Save a YouTube link, then open Manual Search on a missing track and choose YouTube Import.` };
   }
-  const found = await lookupLinks(dataFolder, [...videos, ...albums], { refresh: true });
+  const found = await lookupLinks(dataFolder, [...videos, ...albums], { refresh: true, saved: savedIds(settings) });
   const failed = found.filter(({ error }) => error);
   if (failed.length) {
     throw new Error(`${failed.length} of ${found.length} links can't be used. ${failed[0].id}: ${failed[0].error}`.slice(0, 450));
