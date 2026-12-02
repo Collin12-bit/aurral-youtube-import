@@ -610,12 +610,41 @@ function releaseReference(album) {
       : []);
 }
 
-// The whole release, track for track, or nothing.
+// YouTube credits the requested artist when its name contains the artist's as
+// whole words ("Queen & David Bowie" for "Queen", but not "Queensryche"), or
+// is the same without spaces, as VEVO channels write it ("PinkFloydVEVO").
+// Never the other way round: "The Queen Tribute Band" isn't credited by "Queen".
+function credits(youtube, requested) {
+  const credit = comparable(youtube);
+  const artist = comparable(requested);
+  return Boolean(credit && artist && (` ${credit} `.includes(` ${artist} `) ||
+    credit.replaceAll(" ", "") === artist.replaceAll(" ", "")));
+}
+
+const otherPerformance = /\b(?:tribute|cover(?:s|ed)?|karaoke|made famous|in the style of|originally performed|sing ?along|backing tracks?|lullaby|8[ -]?bit|reimagined)\b/i;
+
+// Matching titles and lengths don't show who plays them: a tribute band's
+// playlist can match a release track for track. YouTube has to credit the
+// requested artist, on the album or on most of its matched videos, and
+// nothing may mark it as another performance unless the request does too.
+function sameRelease(saved, album, tracks) {
+  const requested = `${album.artist} ${album.title}`;
+  const marked = [saved.title, saved.artist,
+    ...tracks.flatMap(({ entry }) => [entry.rawTitle ?? entry.title, entry.artist])]
+    .some((text) => otherPerformance.test(text ?? "") && !otherPerformance.test(requested));
+  if (marked) return false;
+  if (credits(saved.artist, album.artist)) return true;
+  const credited = tracks.filter(({ entry }) => credits(entry.artist, album.artist)).length;
+  return credited >= tracks.length * 0.8;
+}
+
+// The whole release, track for track, from the requested artist, or nothing.
 function planAlbum(saved, album) {
   const reference = releaseReference(album);
   if (!reference.length || reference.length !== album.tracks.length) return null;
   const { tracks, skipped } = matchAlbumPlaylist(saved.tracks, reference);
   if (skipped || tracks.length !== reference.length) return null;
+  if (!sameRelease(saved, album, tracks)) return null;
   const artist = String(album.artist || saved.artist);
   const title = String(album.title || saved.title);
   const discs = new Set(tracks.map(({ disc }) => disc)).size > 1;
@@ -781,6 +810,8 @@ async function albumStatus({ dataFolder, id, directory }) {
     startWorker(dataFolder, id);
     return { done: false };
   }
+  // Tracks that failed every retry are left out. Aurral imports what arrived
+  // and searches for the rest on their own, so they aren't lost.
   const done = files.filter(({ state: progress }) => progress === "done");
   if (!done.length) {
     throw new Error(`No track could be downloaded. ${files.find(({ error }) => error)?.error ?? ""}`.trim());

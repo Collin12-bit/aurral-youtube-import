@@ -379,3 +379,37 @@ test("looking up some links keeps the cached details of the others", async (t) =
   assert.deepEqual(Object.keys(JSON.parse(await readFile(join(dataFolder, "videos.json"), "utf8"))).sort(),
     [albumId, id].sort());
 });
+
+test("an album is offered only when YouTube credits the requested artist and it isn't a tribute", async (t) => {
+  const { folder, dataFolder } = await fixture(t);
+  const titles = ["Speak to Me", "Breathe", "Time"];
+  const release = (artist = "Pink Floyd", title = "The Dark Side of the Moon") => ({ artist, title,
+    tracks: titles.map((name, i) => ({ title: name, trackNumber: i + 1, discNumber: 1, durationMs: 200_000 })) });
+  const playlist = (title, channel, entryTitle = (name) => name) => ({ id: albumId, title, playlist_count: 3,
+    entries: titles.map((name, i) => ({ id: `floydTrack${i}`, title: entryTitle(name), duration: 200, channel })) });
+  const offered = async (info, album = release()) => {
+    const fake = join(folder, "bin", "yt-dlp");
+    await writeFile(fake, (await readFile(fake, "utf8")).replace(/echo '\{"id":"OLAK5uy_fixture1".*' ;;/, `echo '${JSON.stringify(info)}' ;;`));
+    await rm(join(dataFolder, "videos.json"), { force: true });
+    return (await plugin.downloadSource.searchAlbum({ settings: { links: albumLink }, dataFolder, album, upgrade: null }))
+      .map(({ title, artist }) => `${artist} – ${title}`);
+  };
+  // Codex's case: every title and length matches, but another band plays it.
+  assert.deepEqual(await offered(playlist("Pink Floyd Tribute", "Tribute Band")), []);
+  // The real artist's album requested for someone else, and a tribute
+  // channel whose name contains the artist's.
+  assert.deepEqual(await offered(playlist("Album - The Dark Side of the Moon", "Pink Floyd - Topic"),
+    release("The Pink Floyd Tribute Band")), []);
+  assert.deepEqual(await offered(playlist("The Dark Side of the Moon", "Pink Floyd Tribute Band")), []);
+  // The right channel, but the playlist says it's a tribute.
+  assert.deepEqual(await offered(playlist("The Dark Side of the Moon (A Tribute)", "Pink Floyd")), []);
+  assert.deepEqual(await offered(playlist("Album", "Pink Floyd", (name) => `${name} (Karaoke Version)`)), []);
+  // The artist's own album, or a playlist whose videos are the artist's.
+  assert.deepEqual(await offered(playlist("Album - The Dark Side of the Moon", "Pink Floyd - Topic")),
+    ["Pink Floyd – The Dark Side of the Moon"]);
+  assert.deepEqual(await offered({ ...playlist("My favourites", null), channel: "Some Listener",
+    entries: playlist("", "PinkFloydVEVO").entries }), ["Pink Floyd – The Dark Side of the Moon"]);
+  // A tribute is fine when that's the album Aurral asked for.
+  assert.deepEqual(await offered(playlist("A Tribute to Pink Floyd", "Tribute Band"),
+    release("Tribute Band", "A Tribute to Pink Floyd")), ["Tribute Band – A Tribute to Pink Floyd"]);
+});
