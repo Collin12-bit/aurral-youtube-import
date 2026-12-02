@@ -13,5 +13,5 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - run: node --check plugins/youtube-import/index.js
+      - run: node --check plugins/youtube-link-import/index.js
       - run: node --test

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import plugin, {
   describeAlbum, describeVideo, matchAlbumPlaylist, parseAlbumLink, parseVideo, savedLinks,
-} from "../plugins/youtube-import/index.js";
+} from "../plugins/youtube-link-import/index.js";
 
 const id = "abc123DEF45";
 const watch = `https://www.youtube.com/watch?v=${id}`;

@@ -884,7 +884,7 @@ async function test({ settings, dataFolder }) {
   if (extra) throw new Error(`Save up to ${maxLinks} links at a time. Remove ${extra}.`);
   const tools = `yt-dlp ${version.stdout.trim()} and ${ffmpeg.stdout.split("\n")[0]}.`;
   if (!videos.length && !albums.length) {
-    return { message: `${tools} Save a YouTube link, then open Manual Search on a missing track and choose YouTube Import.` };
+    return { message: `${tools} Save a YouTube link, then open Manual Search on a missing track and choose YouTube Link Import.` };
   }
   const found = await lookupLinks(dataFolder, [...videos, ...albums], { refresh: true, saved: savedIds(settings) });
   const failed = found.filter(({ error }) => error);

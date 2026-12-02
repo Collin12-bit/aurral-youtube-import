@@ -2,7 +2,7 @@
 # tagged v<version>, whenever that version has none yet. Aurral installs and
 # updates plugins from a repo's latest release, using its first .zip asset.
 #
-# To release: bump "version" in plugins/youtube-import/manifest.json, add its
+# To release: bump "version" in plugins/youtube-link-import/manifest.json, add its
 # section to CHANGELOG.md, and push to main. It can also be run by hand from
 # the Actions tab.
 name: Release
@@ -10,7 +10,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [plugins/youtube-import/manifest.json, .github/workflows/release.yml]
+    paths: [plugins/youtube-link-import/manifest.json, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(jq -r .version plugins/youtube-import/manifest.json)"
+          tag="v$(jq -r .version plugins/youtube-link-import/manifest.json)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists, nothing to do"
@@ -42,15 +42,15 @@ jobs:
       - name: Test
         if: steps.version.outputs.exists != 'true'
         run: |
-          node --check plugins/youtube-import/index.js
+          node --check plugins/youtube-link-import/index.js
           node --test
 
       - name: Build the plugin zip
         if: steps.version.outputs.exists != 'true'
         run: |
-          mkdir -p zip/youtube-import
-          cp plugins/youtube-import/manifest.json plugins/youtube-import/index.js README.md LICENSE zip/youtube-import/
-          (cd zip && zip -r ../youtube-import.zip youtube-import)
+          mkdir -p zip/youtube-link-import
+          cp plugins/youtube-link-import/manifest.json plugins/youtube-link-import/index.js README.md LICENSE zip/youtube-link-import/
+          (cd zip && zip -r ../youtube-link-import.zip youtube-link-import)
 
       - name: Publish the release
         if: steps.version.outputs.exists != 'true'
@@ -65,7 +65,7 @@ jobs:
             /^## / { inside = (index($0, "## " v " ") == 1 || $0 == "## " v); next }
             inside' CHANGELOG.md > notes.md 2>/dev/null || true
           if [ -s notes.md ]; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
-          gh release create "$TAG" youtube-import.zip \
+          gh release create "$TAG" youtube-link-import.zip \
             --target "$GITHUB_SHA" \
-            --title "YouTube Import $version" \
+            --title "YouTube Link Import $version" \
             "${notes[@]}"

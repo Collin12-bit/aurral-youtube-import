@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+Renamed to **YouTube Link Import** (`youtube-link-import`), so it's clear how it differs from Aurral's own YouTube source. Aurral treats the new name as a separate plugin: install YouTube Link Import, copy your links into it, and remove YouTube Import. Nothing else changed.
+
 ## 2.0.0
 
 YouTube Import now fills whole albums.
