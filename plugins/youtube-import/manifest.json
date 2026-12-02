@@ -1,9 +1,9 @@
 {
   "id": "youtube-import",
   "name": "YouTube Import",
-  "version": "2.0.0-beta.1",
+  "version": "2.0.0",
   "api": 1,
-  "description": "Adds YouTube links you save to Manual Search, so you can fill a missing track from a specific video.",
+  "description": "Fill missing tracks, or whole albums, from YouTube videos, albums and playlists you save.",
   "repository": "https://github.com/Collin12-bit/aurral-youtube-import",
   "uses": [
     "YouTube",
@@ -14,7 +14,7 @@
       "key": "links",
       "label": "YouTube links",
       "type": "text",
-      "help": "One or more single-video YouTube or YouTube Music links, separated by spaces. Then open Manual Search on a missing track and choose YouTube Import."
+      "help": "Videos, YouTube Music albums or playlists, separated by spaces. Use Manual Search on a missing track and choose YouTube Import, or let Aurral fill whole albums automatically."
     }
   ],
   "test": true,

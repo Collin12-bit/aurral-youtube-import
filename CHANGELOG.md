@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.0
+
+YouTube Import now fills whole albums.
+
+- Save YouTube Music album pages and playlists alongside single videos.
+- Manual Search on a missing track lists the matching videos from your saved albums, best match first.
+- When Aurral looks for a whole album, the plugin offers a saved album that matches every track by title, credits the same artist, isn't a tribute or cover version, and fits Aurral's length check. Aurral then downloads only the tracks it's missing.
+- The title matcher allows for spelling differences and composer prefixes, and keeps classical catalog numbers and movements apart.
+- The plugin's log shows each likely match, download and album decision.
+
+**Updating from 1.1.0:** your saved links carry over.
+
 ## 1.1.0
 
 YouTube Import now works inside Manual Search.
