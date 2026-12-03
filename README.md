@@ -51,4 +51,4 @@ This plugin was called YouTube Import (`youtube-import`) until 2.0.1. Aurral tre
 
 ## AI disclosure
 
-AI tools helped write, review and document this plugin. Automated tests cover the main workflows with fixtures, and searches, downloads and a whole-album import were tested on a live Aurral server with real YouTube links. Behavior can vary with your versions of Aurral and yt-dlp.
+Built with Claude Code (Claude Opus 5.5). Version 1.0 was written with OpenAI Codex. Automated tests cover the main workflows with fixtures, and searches, downloads and a whole-album import were tested on a live Aurral server with real YouTube links. Behavior can vary with your versions of Aurral and yt-dlp.
